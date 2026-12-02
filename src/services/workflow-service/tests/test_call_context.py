@@ -506,10 +506,10 @@ def test_signed_public_cancel_and_step_read_reject_before_protected_work(
     lookup = AsyncMock(wraps=original_lookup)
     monkeypatch.setattr(components.run_store, "get_run", lookup)
     claims = _gateway_claims()
-    claims["permissions"] = ["run:cancel" if operation == "cancel" else "run:read"]
     if rejected == "grant":
         claims["permissions"] = ["workflow:execute"]
     else:
+        claims["permissions"] = ["run:cancel" if operation == "cancel" else "run:read"]
         claims["workspaceId"] = "other-workspace"
     headers = [
         *_gateway_headers(key, claims),
