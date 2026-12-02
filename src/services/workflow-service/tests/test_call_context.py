@@ -1,4 +1,8 @@
-"""Regress public Gateway trust, private Trigger provenance and the dev-only shim."""
+"""Regress Gateway trust, real public handlers and private Trigger provenance.
+
+Actual factories, routers, controllers and local storage run against a
+sidecar-free runtime; these tests do not certify deployed transport.
+"""
 
 from __future__ import annotations
 
@@ -27,7 +31,6 @@ from httpx import Response
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from custos_workflow.bindings.registry import InMemoryActivityTypeRegistry
 from custos_workflow.call_context import (
     PRINCIPAL_HEADER,
     WORKSPACE_HEADER,
@@ -41,15 +44,14 @@ from custos_workflow.clients._errors import (
 )
 from custos_workflow.clients.trigger import FakeTriggerServiceClient
 from custos_workflow.document import WorkflowDocument
-from custos_workflow.providers import RunComponents
+from custos_workflow.providers import RunComponents, load_run_components
 from custos_workflow.runs.controller import WorkflowVersion
 from custos_workflow.runs.errors import RunStateConflictError
-from custos_workflow.runs.ids import derive_run_id
+from custos_workflow.runs.ids import RunId, derive_run_id
 from custos_workflow.runs.model import RunStatus
 from custos_workflow.runs.public_start import PublicRunStarter
-from custos_workflow.runs.trigger_delivery import TriggerDeliveryController
-from custos_workflow.runtime._common import ScheduleWorkflowRequest
-from custos_workflow.validator import StartRunValidator
+from custos_workflow.runtime._common import GetRunStateRequest, ScheduleWorkflowRequest
+from custos_workflow.runtime._common import RunStatus as RuntimeRunStatus
 from custos_workflow.validator.errors import WorkspaceUnauthorizedError
 
 
@@ -253,9 +255,10 @@ class _CallerCatalog:
     """Reject legacy reads and record the actual pinned identity selected by the public route."""
 
     def __init__(self) -> None:
-        """Provide a pure Workflow; no downstream activity authority is fabricated."""
+        """Provide a pure Workflow, optionally kept running for cancellation checks."""
         self.calls: list[ExecutionIdentity] = []
         self.denied = False
+        self.waiting = False
 
     async def get_workflow_version(self, workspace: str, version: str) -> WorkflowVersion:
         """Make any validator/controller unsigned lookup fail this regression immediately."""
@@ -264,7 +267,7 @@ class _CallerCatalog:
     async def get_execution_workflow_version(
         self, workspace: str, version: str, identity: ExecutionIdentity
     ) -> WorkflowVersion:
-        """Record scoped reads and simulate a downstream authorization denial when requested."""
+        """Return a scoped executable or waiting Workflow, unless Catalog access is denied."""
         self.calls.append(identity)
         if self.denied:
             raise WorkspaceUnauthorizedError("execution account cannot read Catalog")
@@ -273,7 +276,16 @@ class _CallerCatalog:
                 "apiVersion": "custos.dev/v1",
                 "kind": "Workflow",
                 "metadata": {"name": "public", "workspace": workspace},
-                "spec": {"steps": [{"id": "proof", "let": {"ok": "${{ true }}"}}]},
+                "spec": {
+                    "steps": [
+                        {
+                            "id": "proof",
+                            "waitFor": {"eventKey": "${{ 'never' }}", "ttl": "PT5M"},
+                        }
+                        if self.waiting
+                        else {"id": "proof", "let": {"ok": "${{ true }}"}}
+                    ]
+                },
             }
         )
         return WorkflowVersion(version, workspace + "/public", "public", "1", document)
@@ -292,22 +304,17 @@ def _caller_bindings(*principals: str) -> ExecutionBindings:
 def caller_start(
     fake_run_components: RunComponents,
 ) -> Iterator[tuple[TestClient, Ed25519PrivateKey, RunComponents, _CallerCatalog]]:
-    """Exercise signed entry, actual public routing and immutable start through the real factory."""
+    """Use actual signed routing and durable graph hydration with a sidecar-free runtime."""
     from custos_workflow.app import create_app
 
-    components = fake_run_components
     catalog = _CallerCatalog()
-    components.start_run_validator = StartRunValidator(
-        catalog=catalog, ledger=components.idempotency_ledger
-    )
-    provider = components.metadata_store
-    assert isinstance(provider, DeliveryStateProvider)
-    components.trigger_delivery_controller = TriggerDeliveryController(
-        provider,
-        components.run_store,
-        components.workflow_client,
-        InMemoryActivityTypeRegistry({}),
-        components.lifecycle_publisher,
+    components = load_run_components(
+        env={"WF_TRIGGER_DELIVERY_ENABLED": "true", "WF_TS_ENDPOINT": "trigger-service"},
+        workflow_runtime=fake_run_components.workflow_runtime,
+        lifecycle_publisher=fake_run_components.lifecycle_publisher,
+        replay_reconciler=fake_run_components.replay_reconciler,
+        catalog=catalog,
+        metadata_store=fake_run_components.metadata_store,
     )
     components.durable_resume_client = FakeTriggerServiceClient()
     key = Ed25519PrivateKey.generate()
@@ -384,6 +391,146 @@ def test_signed_public_start_pins_caller_and_never_uses_background_default(
     changed = _start_public(client, key, extra={"inputs": {"edited": True}})
     assert changed.status_code == 409
     assert len(catalog.calls) == 1
+
+
+def test_signed_public_cancel_terminates_running_work_and_preserves_accepted_input(
+    caller_start: tuple[TestClient, Ed25519PrivateKey, RunComponents, _CallerCatalog],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real public handler cancels a live run using its exact signed route grant."""
+    client, key, components, catalog = caller_start
+    catalog.waiting = True
+    started = _start_public(client, key)
+    assert started.status_code == 202, started.text
+    run_id = RunId(started.json()["runId"])
+    assert client.portal is not None
+    before_runtime = client.portal.call(
+        components.workflow_client.get_workflow_state, GetRunStateRequest(str(run_id))
+    )
+    assert before_runtime is not None and before_runtime.status is RuntimeRunStatus.RUNNING
+    provider = components.metadata_store
+    assert isinstance(provider, DeliveryStateProvider)
+    accepted = client.portal.call(provider.get_workflow_start, WorkspaceId("ws"), str(run_id))
+    assert accepted is not None
+    cancel = AsyncMock(wraps=components.run_controller.cancel_run)
+    monkeypatch.setattr(components.run_controller, "cancel_run", cancel)
+    claims = _gateway_claims()
+    claims.update(actingPrincipalId="cancelling-operator", permissions=["run:cancel"])
+    headers = [
+        *_gateway_headers(key, claims),
+        (WORKSPACE_HEADER, "spoofed-workspace"),
+        (PRINCIPAL_HEADER, "spoofed-principal"),
+    ]
+
+    response = client.post(
+        f"/v1/workspaces/ws/runs/{run_id}:cancel",
+        headers=headers,
+        json={"reason": "operator request"},
+    )
+
+    assert response.status_code == 202, response.text
+    assert response.json()["runId"] == str(run_id)
+    assert response.json()["status"] == "cancelled"
+    cancel.assert_awaited_once_with(workspace_id="ws", run_id=run_id, reason="operator request")
+    stored = client.portal.call(components.run_store.get_run, "ws", run_id)
+    assert stored is not None and stored.status is RunStatus.CANCELLED
+    assert stored.reason == "operator request"
+    runtime = client.portal.call(
+        components.workflow_client.get_workflow_state, GetRunStateRequest(str(run_id))
+    )
+    assert runtime is not None and runtime.status is RuntimeRunStatus.TERMINATED
+    assert (
+        client.portal.call(provider.get_workflow_start, WorkspaceId("ws"), str(run_id)) == accepted
+    )
+    readback = client.get(
+        f"/v1/workspaces/ws/runs/{run_id}",
+        headers=_gateway_headers(key, _gateway_claims()),
+    )
+    assert readback.status_code == 200 and readback.json()["status"] == "cancelled"
+
+
+def test_signed_public_step_read_projects_the_actual_persisted_graph(
+    caller_start: tuple[TestClient, Ed25519PrivateKey, RunComponents, _CallerCatalog],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The signed read reaches the real controller and projects its stored compiled step."""
+    client, key, components, _ = caller_start
+    started = _start_public(client, key)
+    assert started.status_code == 202, started.text
+    run_id = RunId(started.json()["runId"])
+    assert client.portal is not None
+    before = client.portal.call(components.run_store.get_run, "ws", run_id)
+    assert before is not None and before.compiled_graph is not None
+    read = AsyncMock(wraps=components.run_controller.get_run)
+    monkeypatch.setattr(components.run_controller, "get_run", read)
+    headers = [
+        *_gateway_headers(key, _gateway_claims()),
+        (WORKSPACE_HEADER, "spoofed-workspace"),
+        (PRINCIPAL_HEADER, "spoofed-principal"),
+    ]
+
+    response = client.get(f"/v1/workspaces/ws/runs/{run_id}/steps/proof", headers=headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "stepId": "proof",
+        "kind": "let",
+        "status": "pending",
+        "attempts": [],
+        "startedAt": None,
+        "finishedAt": None,
+        "outputs": None,
+    }
+    read.assert_awaited_once_with(workspace_id="ws", run_id=run_id)
+    assert client.portal.call(components.run_store.get_run, "ws", run_id) == before
+
+
+@pytest.mark.parametrize("operation", ["cancel", "step-read"])
+@pytest.mark.parametrize("rejected", ["grant", "workspace"])
+def test_signed_public_cancel_and_step_read_reject_before_protected_work(
+    caller_start: tuple[TestClient, Ed25519PrivateKey, RunComponents, _CallerCatalog],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    rejected: str,
+) -> None:
+    """Wrong signed grants or tenants never reach a run lookup or mutate running work."""
+    client, key, components, catalog = caller_start
+    catalog.waiting = True
+    started = _start_public(client, key)
+    assert started.status_code == 202, started.text
+    run_id = RunId(started.json()["runId"])
+    assert client.portal is not None
+    original_lookup = components.run_store.get_run
+    before = client.portal.call(original_lookup, "ws", run_id)
+    assert before is not None and before.status is RunStatus.RUNNING
+    lookup = AsyncMock(wraps=original_lookup)
+    monkeypatch.setattr(components.run_store, "get_run", lookup)
+    claims = _gateway_claims()
+    if rejected == "grant":
+        claims["permissions"] = ["workflow:execute"]
+    else:
+        claims["permissions"] = ["run:cancel" if operation == "cancel" else "run:read"]
+        claims["workspaceId"] = "other-workspace"
+    headers = [
+        *_gateway_headers(key, claims),
+        (WORKSPACE_HEADER, "ws"),
+        (PRINCIPAL_HEADER, "operator"),
+    ]
+    path = f"/v1/workspaces/ws/runs/{run_id}"
+
+    response = (
+        client.post(path + ":cancel", headers=headers, json={"reason": "must not apply"})
+        if operation == "cancel"
+        else client.get(path + "/steps/proof", headers=headers)
+    )
+
+    assert response.status_code == 403, response.text
+    lookup.assert_not_awaited()
+    assert client.portal.call(original_lookup, "ws", run_id) == before
+    runtime = client.portal.call(
+        components.workflow_client.get_workflow_state, GetRunStateRequest(str(run_id))
+    )
+    assert runtime is not None and runtime.status is RuntimeRunStatus.RUNNING
 
 
 @pytest.mark.parametrize("principals", [(), ("operator", "operator")])
