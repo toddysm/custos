@@ -511,8 +511,12 @@ even if subscription configuration changes. Terminal dispatch/capture clears the
 pending snapshot; bounded retention cleanup can erase expired orphan payloads
 without deleting identity/fencing metadata or rematching a new target.
 
-Starts use the original deterministic run ID and the runtime's atomic
-ignore-existing policy, including completed instances. Resumes use protocol-2
+Starts use the original deterministic run ID and a separately persisted runtime
+execution ID. Dapr >=1.18.6 atomically deduplicates retries of that execution,
+including completed instances, while its history is retained; the Python SDK's
+deprecated reuse-policy argument is not sufficient. Pending legacy snapshots
+without that execution ID fail explicitly with `replay_unsafe` rather than
+rescheduling under a new execution. Resumes use protocol-2
 channels bound to workspace, run, step and event name, plus durable consumer
 acknowledgement. Retrying an uncertain send therefore cannot satisfy a later
 same-name wait. Run inputs persist the protocol choice and compiled graph before

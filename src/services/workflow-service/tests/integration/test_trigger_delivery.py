@@ -393,6 +393,40 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
         await runtime.shutdown()
 
 
+async def test_unprotected_legacy_start_is_not_rescheduled(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old pending snapshot cannot acquire a new execution ID and recreate accepted work."""
+    from custos_workflow.runs.errors import RunStateConflictError
+
+    original_put = harness.delivery.put_workflow_start
+
+    async def put_legacy(run: Run, saved: WorkflowStart) -> WorkflowStart:
+        """Retain the pre-rollout persisted input shape without the new scheduling identity."""
+        payload = json.loads(saved.input_json)
+        payload.pop("runtime_execution_id")
+        return await original_put(run, replace(saved, input_json=json.dumps(payload)))
+
+    monkeypatch.setattr(harness.delivery, "put_workflow_start", put_legacy)
+    runtime = FakeWorkflowRuntime()
+    client = FakeWorkflowClient(runtime=runtime)
+    schedule = AsyncMock(wraps=client.schedule_new_workflow)
+    monkeypatch.setattr(client, "schedule_new_workflow", schedule)
+    controller = TriggerDeliveryController(
+        harness.delivery,
+        InProcessRunStore(harness.metadata),
+        client,
+        InMemoryActivityTypeRegistry({}),
+        InMemoryLifecycleEventPublisher(),
+    )
+    until = await harness.delivery.delivery_now() + timedelta(days=30)
+    with pytest.raises(RunStateConflictError, match="replay_unsafe"):
+        await controller.start(str(WS), version(), {}, "legacy-pending", until)
+    with pytest.raises(RunStateConflictError, match="replay_unsafe"):
+        await controller.lookup_start(str(WS), "version", {}, "legacy-pending", until)
+    schedule.assert_not_awaited()
+
+
 async def test_run_lists_do_not_hydrate_durable_graphs(
     harness: Harness,
     monkeypatch: pytest.MonkeyPatch,

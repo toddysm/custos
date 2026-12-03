@@ -84,13 +84,18 @@ WorkflowRef: TypeAlias = Callable[..., Any] | str
 
 @dataclass(frozen=True)
 class ScheduleWorkflowRequest:
-    """Request payload for :meth:`WorkflowClient.schedule_new_workflow`."""
+    """Schedule work; preserved starts require a persisted execution ID and instance ID.
+
+    The execution ID identifies one accepted start across retries, including
+    after completion. It is not a request-local nonce or an authorization token.
+    """
 
     workflow: WorkflowRef
     input: Any = None
     instance_id: str | None = None
     start_at: datetime | None = None
     preserve_existing: bool = False
+    execution_id: str | None = None
 
 
 @dataclass(frozen=True)

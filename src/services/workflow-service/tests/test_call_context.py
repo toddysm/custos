@@ -834,10 +834,12 @@ def test_public_start_recovers_lost_runtime_ack_without_another_catalog_read(
     client, key, components, catalog = caller_start
     original = components.workflow_client.schedule_new_workflow
     calls = 0
+    scheduled: list[ScheduleWorkflowRequest] = []
 
     async def lose_first_ack(request: ScheduleWorkflowRequest) -> str:
         """Lose the response after the real repository runtime has accepted the instance."""
         nonlocal calls
+        scheduled.append(request)
         result = await original(request)
         calls += 1
         if calls == 1:
@@ -850,6 +852,10 @@ def test_public_start_recovers_lost_runtime_ack_without_another_catalog_read(
     assert recovered.status_code == 202
     assert recovered.json()["runId"] == derive_run_id("ws", "public-key")
     assert calls == 2 and len(catalog.calls) == 1
+    assert scheduled[0].execution_id
+    assert scheduled[0].execution_id == scheduled[1].execution_id
+    assert scheduled[0].input == scheduled[1].input
+    assert scheduled[0].input["runtime_execution_id"] == scheduled[0].execution_id
 
 
 def test_public_completed_replay_survives_missing_receipt_without_scheduling(
