@@ -162,10 +162,36 @@ not successful verification.
 | `controlled-failure-diagnostics.json` | Diagnostics for the separate controlled proof, including its expected failed step or a failed proof attempt. |
 
 When `failedPhase` is `runtime-start-recovery`, inspect `recoveryProbeFailure`
-for the exec exit code, exact-source correlation and bounded native exception
-types/source locations. Messages, locals and private stdout/stderr are excluded.
+for the exec exit code and exact-source correlation:
+
+- `operation` identifies a fixed stage, `waiting` or `recovery` instance role,
+  instance ID and UTC start/failure window. Concurrent calls annotate their own
+  original exception; diagnostics do not retry or replace the failing operation.
+- Each exception includes an allowlisted native `grpcStatus` (or `null` for
+  non-gRPC exceptions), up to four relevant probe/application frames plus the
+  deepest frame, and explicit `framesTruncated`. At most five exceptions are
+  retained, with `chainTruncated` identifying an incomplete chain.
+- `podName` identifies the actual tested-image probe pod, not an arbitrary
+  deployment replica. `recoverySidecarDiagnostics` reads only its Dapr sidecar,
+  bounded to 200 lines/64 KiB since the failed operation began. It retains up
+  to five known gRPC status enums whose log line contains the exact instance
+  ID and a timestamp in the operation window (with five seconds of delivery
+  tolerance after failure).
+
+Sidecar `captured` records are correlated diagnostic candidates, not a causal
+server explanation. Standard `code = CamelCase` gRPC text is supported; other
+formats, missing instance/time matches, absent operation/pod identity and failed
+collection are explicitly `uncorrelated` or `unavailable`, with a fixed reason
+and safe collection-error type where applicable. These gaps must not be inferred
+as transport, authentication or duplicate-instance causes.
+
+Messages, request payloads, metadata, locals, source text and private stdout/stderr
+are excluded; unknown status values are never copied. Collection happens before
+the existing owned cleanup, without changing its lifetime or acceptance gates.
 `exec-exit` or `invalid-record` explicitly means no valid causal record was
 retained; neither category nor a diagnostic record is recovery-success evidence.
+Local tests use an actual failing gRPC server and the installed SDK through the
+CLI/exec/artifact path; this verifies diagnostic plumbing, not deployed recovery.
 
 The controlled step runs after the ordinary lifecycle step. If an earlier step
 fails, the controlled step can be skipped and its files absent. Conversely, a

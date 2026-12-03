@@ -14,8 +14,8 @@ recovers its pending receipt with fresh providers, and verifies concurrent
 active/terminal retries retain the original runtime executions.
 Diagnostic privacy rejection happens before file/log output; CLI command
 timeouts exit nonzero with safe error metadata, never the injected command.
-Recovery probe failures retain native exception types and bounded source
-locations, never exception messages, locals or captured private command streams.
+Recovery probe failures retain native status, operation/instance correlation and
+bounded application/library locations, never messages, locals or private streams.
 """
 
 from __future__ import annotations
@@ -33,10 +33,12 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from collections.abc import Awaitable
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 WORKSPACE = "workspace-default"
@@ -108,6 +110,119 @@ PROBE_ERROR_TYPES = DIAGNOSTIC_ERROR_TYPES | {
     "ModuleNotFoundError",
     "AssertionError",
 }
+GRPC_STATUS_CODES = frozenset(
+    {
+        "OK",
+        "CANCELLED",
+        "UNKNOWN",
+        "INVALID_ARGUMENT",
+        "DEADLINE_EXCEEDED",
+        "NOT_FOUND",
+        "ALREADY_EXISTS",
+        "PERMISSION_DENIED",
+        "RESOURCE_EXHAUSTED",
+        "FAILED_PRECONDITION",
+        "ABORTED",
+        "OUT_OF_RANGE",
+        "UNIMPLEMENTED",
+        "INTERNAL",
+        "UNAVAILABLE",
+        "DATA_LOSS",
+        "UNAUTHENTICATED",
+    }
+)
+RECOVERY_OPERATIONS = frozenset(
+    {
+        "initial-provider-open",
+        "initial-state-read",
+        "active-snapshot-read",
+        "active-retry",
+        "active-state-read",
+        "lost-ack-start",
+        "lost-ack-schedule",
+        "lost-ack-state-read",
+        "fresh-provider-open",
+        "pending-acceptance-read",
+        "fresh-provider-recovery",
+        "terminal-retry",
+        "terminal-state-read",
+        "accepted-snapshot-read",
+        "completed-receipt-read",
+    }
+)
+_Result = TypeVar("_Result")
+
+
+class RecoveryOperation:
+    """Annotate the original failure with a fixed operation; never suppress or replace it."""
+
+    def __init__(self, name: str, role: str, instance_id: str) -> None:
+        """Bind one awaited operation to the waiting or recovery fixture, not request payloads."""
+        if name not in RECOVERY_OPERATIONS or role not in {"waiting", "recovery"}:
+            raise ValueError("invalid recovery operation label")
+        self.record: dict[str, Any] = {
+            "name": name,
+            "instanceRole": role,
+            "instanceId": instance_id,
+        }
+
+    def __enter__(self) -> None:
+        """Start the UTC correlation window immediately before the awaited operation."""
+        self.record["startedAt"] = datetime.now(UTC).isoformat(timespec="microseconds")
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Keep the innermost operation on the same exception object, including concurrent failures."""
+        if error is not None:
+            self.record["failedAt"] = datetime.now(UTC).isoformat(
+                timespec="microseconds"
+            )
+            error.__dict__.setdefault("_recovery_probe_operation", self.record)
+
+
+async def recovery_call(
+    name: str, role: str, instance_id: str, pending: Awaitable[_Result]
+) -> _Result:
+    """Await exactly once with task-local failure annotation; preserve cancellation and native errors."""
+    with RecoveryOperation(name, role, instance_id):
+        return await pending
+
+
+def validate_recovery_operation(value: object, run_id: str) -> dict[str, Any] | None:
+    """Project fixed labels, canonical instance identity and a bounded UTC operation window."""
+    if value is None:
+        return None
+    if (
+        not isinstance(value, dict)
+        or value.get("name") not in RECOVERY_OPERATIONS
+        or value.get("instanceRole") not in {"waiting", "recovery"}
+        or not isinstance(value.get("instanceId"), str)
+        or re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value["instanceId"]
+        )
+        is None
+        or (value["instanceRole"] == "waiting" and value["instanceId"] != run_id)
+        or (value["instanceRole"] == "recovery" and value["instanceId"] == run_id)
+        or any(
+            not isinstance(value.get(key), str)
+            or re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00", value[key])
+            is None
+            for key in ("startedAt", "failedAt")
+        )
+    ):
+        raise ValueError("invalid recovery operation correlation")
+    started = datetime.fromisoformat(value["startedAt"])
+    failed = datetime.fromisoformat(value["failedAt"])
+    if not timedelta(0) <= failed - started <= timedelta(minutes=3):
+        raise ValueError("recovery operation window exceeds its bound")
+    return {
+        key: value[key]
+        for key in ("name", "instanceRole", "instanceId", "startedAt", "failedAt")
+    }
 
 
 class RecoveryProbeFailure(RuntimeError):
@@ -124,13 +239,17 @@ class RecoveryProbeFailure(RuntimeError):
 def recovery_probe_failure(
     error: BaseException, sha: str, run_id: str
 ) -> dict[str, Any]:
-    """Summarize at most five native exceptions and five frames each, without formatting values."""
+    """Keep up to four first-party frames plus the leaf, native status and the failing operation."""
+    import grpc
+
     exceptions: list[dict[str, Any]] = []
+    operation = None
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen and len(exceptions) < 5:
         seen.add(id(current))
         frames = []
+        application_frames = []
         for frame, line in traceback.walk_tb(current.__traceback__):
             filename = Path(frame.f_code.co_filename).name
             if filename == "<string>":
@@ -140,12 +259,33 @@ def recovery_probe_failure(
             function = frame.f_code.co_name
             if re.fullmatch(r"[A-Za-z0-9_<>-]{1,100}", function) is None:
                 function = "unrecognized"
-            frames.append({"file": filename, "function": function, "line": line})
+            location = {"file": filename, "function": function, "line": line}
+            frames.append(location)
+            if (
+                filename == "public_workflow.py"
+                or "custos_workflow" in Path(frame.f_code.co_filename).parts
+            ):
+                application_frames.append(location)
+        selected = application_frames[-4:] if application_frames else frames[-4:]
+        if frames and frames[-1] not in selected:
+            selected.append(frames[-1])
+        status = None
+        if isinstance(current, grpc.RpcError) and isinstance(current, grpc.Call):
+            code = current.code()
+            if isinstance(code, grpc.StatusCode):
+                status = code.name
+        annotated = validate_recovery_operation(
+            getattr(current, "_recovery_probe_operation", None), run_id
+        )
+        if annotated is not None and (operation is None or status is not None):
+            operation = annotated
         name = type(current).__name__
         exceptions.append(
             {
                 "errorType": name if name in PROBE_ERROR_TYPES else "unrecognized",
-                "frames": diagnostic_source_frames(frames[-5:]),
+                "grpcStatus": status,
+                "frames": diagnostic_source_frames(selected),
+                "framesTruncated": len(selected) < len(frames),
             }
         )
         current = (
@@ -156,6 +296,8 @@ def recovery_probe_failure(
         "runId": run_id,
         "category": "probe-exception",
         "commandExitCode": None,
+        "operation": operation,
+        "podName": None,
         "exceptions": exceptions,
         "chainTruncated": current is not None,
     }
@@ -184,19 +326,41 @@ def validate_recovery_probe_failure(
         raise ValueError("invalid or stale recovery probe diagnostic")
     exceptions: list[dict[str, Any]] = []
     for row in value["exceptions"]:
-        if not isinstance(row, dict) or row.get("errorType") not in PROBE_ERROR_TYPES:
+        if (
+            not isinstance(row, dict)
+            or row.get("errorType") not in PROBE_ERROR_TYPES
+            or "grpcStatus" not in row
+            or (
+                row["grpcStatus"] is not None
+                and (
+                    not isinstance(row["grpcStatus"], str)
+                    or row["grpcStatus"] not in GRPC_STATUS_CODES
+                )
+            )
+            or type(row.get("framesTruncated")) is not bool
+        ):
             raise ValueError("invalid recovery probe exception")
         exceptions.append(
             {
                 "errorType": row["errorType"],
+                "grpcStatus": row["grpcStatus"],
                 "frames": diagnostic_source_frames(row.get("frames")),
+                "framesTruncated": row["framesTruncated"],
             }
         )
+    pod = value.get("podName")
+    if pod is not None and (
+        not isinstance(pod, str)
+        or re.fullmatch(r"custos-workflow-service-[a-z0-9-]{1,100}", pod) is None
+    ):
+        raise ValueError("invalid recovery probe pod identity")
     return {
         "sha": sha,
         "runId": run_id,
         "category": value["category"],
         "commandExitCode": value.get("commandExitCode"),
+        "operation": validate_recovery_operation(value.get("operation"), run_id),
+        "podName": pod,
         "exceptions": exceptions,
         "chainTruncated": value["chainTruncated"],
     }
@@ -730,10 +894,20 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
 
         async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
             """Keep metadata unreconciled so recovery must actually retry terminal scheduling."""
-            result = await super().schedule_new_workflow(request)
+            result = await recovery_call(
+                "lost-ack-schedule",
+                "recovery",
+                recovered_id,
+                super().schedule_new_workflow(request),
+            )
             async with asyncio.timeout(60):
                 while True:
-                    state = await self.get_workflow_state(GetRunStateRequest(result))
+                    state = await recovery_call(
+                        "lost-ack-state-read",
+                        "recovery",
+                        result,
+                        self.get_workflow_state(GetRunStateRequest(result)),
+                    )
                     if state is not None and state.status == RunStatus.COMPLETED:
                         self.completed = state
                         raise OSError(
@@ -780,12 +954,20 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
                 components,
             )
 
-        first, components = await starter()
-        active = await components.workflow_client.get_workflow_state(
-            GetRunStateRequest(run_id)
+        first, components = await recovery_call(
+            "initial-provider-open", "waiting", run_id, starter()
         )
-        active_saved = await first.delivery.provider.get_workflow_start(
-            WorkspaceId(WORKSPACE), run_id
+        active = await recovery_call(
+            "initial-state-read",
+            "waiting",
+            run_id,
+            components.workflow_client.get_workflow_state(GetRunStateRequest(run_id)),
+        )
+        active_saved = await recovery_call(
+            "active-snapshot-read",
+            "waiting",
+            run_id,
+            first.delivery.provider.get_workflow_start(WorkspaceId(WORKSPACE), run_id),
         )
         if active is None or active.status != RunStatus.RUNNING or active_saved is None:
             raise RuntimeError(
@@ -804,12 +986,27 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
             execution_id=active_input.runtime_execution_id,
         )
         await asyncio.gather(
-            components.workflow_client.schedule_new_workflow(active_request),
-            components.workflow_client.schedule_new_workflow(active_request),
+            recovery_call(
+                "active-retry",
+                "waiting",
+                run_id,
+                components.workflow_client.schedule_new_workflow(active_request),
+            ),
+            recovery_call(
+                "active-retry",
+                "waiting",
+                run_id,
+                components.workflow_client.schedule_new_workflow(active_request),
+            ),
         )
         if (
-            await components.workflow_client.get_workflow_state(
-                GetRunStateRequest(run_id)
+            await recovery_call(
+                "active-state-read",
+                "waiting",
+                run_id,
+                components.workflow_client.get_workflow_state(
+                    GetRunStateRequest(run_id)
+                ),
             )
             != active
         ):
@@ -820,7 +1017,12 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
         cleanup.push_async_callback(lossy.aclose)
         first.delivery.runtime = lossy
         try:
-            await first.start(WORKSPACE, f"{WORKSPACE}/{WORKFLOW}@1", {}, key, context)
+            await recovery_call(
+                "lost-ack-start",
+                "recovery",
+                recovered_id,
+                first.start(WORKSPACE, f"{WORKSPACE}/{WORKFLOW}@1", {}, key, context),
+            )
         except WorkflowRuntimeUnavailableError:
             if lossy.completed is None:
                 raise RuntimeError(
@@ -831,15 +1033,20 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
         before = lossy.completed
         if before is None or before.instance_id != recovered_id:
             raise RuntimeError("lost acknowledgement has no actual completed execution")
-        recovered, components = await starter()
+        recovered, components = await recovery_call(
+            "fresh-provider-open", "recovery", recovered_id, starter()
+        )
         provider = recovered.delivery.provider
-        saved = await provider.get_workflow_start(WorkspaceId(WORKSPACE), recovered_id)
-        current = await components.run_store.get_run(
-            WORKSPACE, derive_run_id(WORKSPACE, key)
-        )
-        receipt = await provider.get_delivery(
-            WorkspaceId(WORKSPACE), "workflow-start", recovered_id
-        )
+        with RecoveryOperation("pending-acceptance-read", "recovery", recovered_id):
+            saved = await provider.get_workflow_start(
+                WorkspaceId(WORKSPACE), recovered_id
+            )
+            current = await components.run_store.get_run(
+                WORKSPACE, derive_run_id(WORKSPACE, key)
+            )
+            receipt = await provider.get_delivery(
+                WorkspaceId(WORKSPACE), "workflow-start", recovered_id
+            )
         if (
             saved is None
             or current is None
@@ -855,8 +1062,11 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
             raise ValueError(
                 "actual accepted start has no persisted runtime execution identity"
             )
-        result, replayed = await recovered.start(
-            WORKSPACE, f"{WORKSPACE}/{WORKFLOW}@1", {}, key, context
+        result, replayed = await recovery_call(
+            "fresh-provider-recovery",
+            "recovery",
+            recovered_id,
+            recovered.start(WORKSPACE, f"{WORKSPACE}/{WORKFLOW}@1", {}, key, context),
         )
         if not replayed or str(result.run_id) != recovered_id:
             raise RuntimeError(
@@ -870,12 +1080,27 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
             execution_id=accepted.runtime_execution_id,
         )
         await asyncio.gather(
-            components.workflow_client.schedule_new_workflow(request),
-            components.workflow_client.schedule_new_workflow(request),
+            recovery_call(
+                "terminal-retry",
+                "recovery",
+                recovered_id,
+                components.workflow_client.schedule_new_workflow(request),
+            ),
+            recovery_call(
+                "terminal-retry",
+                "recovery",
+                recovered_id,
+                components.workflow_client.schedule_new_workflow(request),
+            ),
         )
         for _ in range(12):
-            observed = await components.workflow_client.get_workflow_state(
-                GetRunStateRequest(recovered_id)
+            observed = await recovery_call(
+                "terminal-state-read",
+                "recovery",
+                recovered_id,
+                components.workflow_client.get_workflow_state(
+                    GetRunStateRequest(recovered_id)
+                ),
             )
             if observed != before:
                 raise RuntimeError(
@@ -883,12 +1108,22 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
                 )
             await asyncio.sleep(0.25)
         if (
-            await provider.get_workflow_start(WorkspaceId(WORKSPACE), recovered_id)
+            await recovery_call(
+                "accepted-snapshot-read",
+                "recovery",
+                recovered_id,
+                provider.get_workflow_start(WorkspaceId(WORKSPACE), recovered_id),
+            )
             != saved
         ):
             raise RuntimeError("recovery changed the immutable accepted snapshot")
-        receipt = await provider.get_delivery(
-            WorkspaceId(WORKSPACE), "workflow-start", recovered_id
+        receipt = await recovery_call(
+            "completed-receipt-read",
+            "recovery",
+            recovered_id,
+            provider.get_delivery(
+                WorkspaceId(WORKSPACE), "workflow-start", recovered_id
+            ),
         )
         if receipt is None or not receipt.completed:
             raise RuntimeError("recovery did not complete the original pending receipt")
@@ -1237,6 +1472,8 @@ def service_probe(service: str, phase: str, run_id: str, sha: str) -> dict[str, 
                 "runId": run_id,
                 "category": "exec-exit",
                 "commandExitCode": result.returncode,
+                "operation": None,
+                "podName": None,
                 "exceptions": [],
                 "chainTruncated": False,
             }
@@ -1250,6 +1487,7 @@ def service_probe(service: str, phase: str, run_id: str, sha: str) -> dict[str, 
                     diagnostic["commandExitCode"] = result.returncode
                 except (TypeError, ValueError):
                     diagnostic["category"] = "invalid-record"
+            diagnostic["podName"] = pod["metadata"]["name"]
             raise RecoveryProbeFailure(diagnostic)
         logs = result.stdout
     else:
@@ -1409,6 +1647,113 @@ def public_start_diagnostics() -> list[str]:
     return [match.group(0) for match in pattern.finditer(logs)]
 
 
+def recovery_sidecar_records(logs: str, operation: dict[str, Any]) -> dict[str, Any]:
+    """Project five timestamp/instance-matched status enums, never sidecar messages.
+
+    Dapr's text logs may render the standard gRPC ``code = CamelCase`` form.
+    A matched UUID and time window identify a diagnostic candidate, not a causal
+    server explanation; unsupported/unmatched output remains explicitly unknown.
+    """
+    started = datetime.fromisoformat(operation["startedAt"])
+    ended = datetime.fromisoformat(operation["failedAt"]) + timedelta(seconds=5)
+    instance = re.compile(
+        r"(?<![0-9A-Za-z-])" + re.escape(operation["instanceId"]) + r"(?![0-9A-Za-z-])"
+    )
+    statuses = {
+        "".join(part.title() for part in name.split("_")): name
+        for name in GRPC_STATUS_CODES
+    }
+    statuses.update({"OK": "OK", "Canceled": "CANCELLED"})
+    status_pattern = re.compile(
+        r"\bcode\s*=\s*(" + "|".join(sorted(statuses)) + r")(?=\s|[\"',;]|$)"
+    )
+    records: list[dict[str, Any]] = []
+    matched_instance = False
+    for line in logs[-65536:].splitlines():
+        timestamp, separator, content = line.partition(" ")
+        if not separator or instance.search(content) is None:
+            continue
+        if (
+            re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z", timestamp)
+            is None
+        ):
+            continue
+        try:
+            observed = datetime.fromisoformat(timestamp)
+        except ValueError:
+            continue
+        if not started <= observed <= ended:
+            continue
+        matched_instance = True
+        status = status_pattern.search(content)
+        if status is not None and len(records) < 5:
+            records.append(
+                {
+                    "timestamp": observed.isoformat(timespec="microseconds"),
+                    "grpcStatus": statuses[status[1]],
+                }
+            )
+    return {
+        "status": "captured" if records else "uncorrelated",
+        "reason": None
+        if records
+        else (
+            "unsupported-status-format"
+            if matched_instance
+            else "no-instance-time-match"
+        ),
+        "records": records,
+    }
+
+
+def recovery_sidecar_diagnostics(probe: dict[str, Any]) -> dict[str, Any]:
+    """Read only the failing probe pod's bounded sidecar window before owned cleanup."""
+    import runtime as smoke
+
+    operation = probe["operation"]
+    report: dict[str, Any] = {
+        "sha": probe["sha"],
+        "runId": probe["runId"],
+        "operation": operation,
+        "podName": probe["podName"],
+        "status": "unavailable",
+        "reason": "missing-operation",
+        "records": [],
+        "collectionErrorType": None,
+    }
+    if operation is None:
+        return report
+    if probe["podName"] is None:
+        report["reason"] = "missing-probe-pod"
+        return report
+    try:
+        logs = smoke.command(
+            [
+                "kubectl",
+                "-n",
+                os.environ["NS"],
+                "logs",
+                probe["podName"],
+                "-c",
+                "daprd",
+                "--timestamps=true",
+                "--since-time=" + operation["startedAt"],
+                "--tail=200",
+                "--limit-bytes=65536",
+            ],
+            errors="replace",
+        )
+    except _PROOF_ERRORS as error:
+        name = type(error).__name__
+        report.update(
+            reason="command-failed",
+            collectionErrorType=name if name in PROBE_ERROR_TYPES else "unrecognized",
+        )
+    else:
+        report.update(recovery_sidecar_records(logs, operation))
+    return report
+
+
 def collect_failure_diagnostics(
     output: Path,
     sha: str,
@@ -1453,6 +1798,9 @@ def collect_failure_diagnostics(
     if probe_failure is not None:
         report["recoveryProbeFailure"] = validate_recovery_probe_failure(
             probe_failure, sha, run_id
+        )
+        report["recoverySidecarDiagnostics"] = recovery_sidecar_diagnostics(
+            report["recoveryProbeFailure"]
         )
     candidates: dict[str, dict[str, Any]] = {}
 
