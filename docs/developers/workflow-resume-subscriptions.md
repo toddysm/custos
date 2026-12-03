@@ -161,6 +161,12 @@ not successful verification.
 | `controlled-failure-evidence.json` | Successful verification of the deliberately failed wait, not a cancellation outcome or historical-503 correction. |
 | `controlled-failure-diagnostics.json` | Diagnostics for the separate controlled proof, including its expected failed step or a failed proof attempt. |
 
+When `failedPhase` is `runtime-start-recovery`, inspect `recoveryProbeFailure`
+for the exec exit code, exact-source correlation and bounded native exception
+types/source locations. Messages, locals and private stdout/stderr are excluded.
+`exec-exit` or `invalid-record` explicitly means no valid causal record was
+retained; neither category nor a diagnostic record is recovery-success evidence.
+
 The controlled step runs after the ordinary lifecycle step. If an earlier step
 fails, the controlled step can be skipped and its files absent. Conversely, a
 green controlled proof deliberately retains `diagnosticOnly: true` and

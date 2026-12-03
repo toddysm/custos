@@ -34,6 +34,22 @@ def smoke_cli_import_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "tests/helm/smoke"))
 
 
+@pytest.fixture
+def recovery_failure() -> dict[str, Any]:
+    """Use native chained failures carrying private values to exercise metadata-only projection."""
+    try:
+        try:
+            raise OSError("synthetic-credential-Error")
+        except OSError as cause:
+            raise ValueError("synthetic-payload-Exception") from cause
+    except ValueError as error:
+        record: dict[str, Any] = public.recovery_probe_failure(
+            error, TAG, "00000000-0000-5000-8000-000000000000"
+        )
+    record["commandExitCode"] = 1
+    return record
+
+
 def managed_render(*, public_execution: bool = False) -> list[dict[str, Any]]:
     """Render the actual profile with the exact overlay used by hosted smoke setup."""
     overlay = smoke.settings(TAG, "custos-system", ["10.96.0.1"], SIDECAR, HELPER)
@@ -1257,7 +1273,10 @@ def test_terminal_candidate_logs_only_identity_and_status(
     ],
 )
 def test_later_proof_failure_retains_nonterminal_candidate(
-    phase: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    phase: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    recovery_failure: dict[str, Any],
 ) -> None:
     """Every later proof failure retains candidate metadata, never terminal or success fabrication."""
     monkeypatch.setenv("NS", "custos-system")
@@ -1272,7 +1291,11 @@ def test_later_proof_failure_retains_nonterminal_candidate(
         "publicReadbackVerified": True,
         "fullReceiverCertification": False,
     }
-    error = ValueError("private-proof-detail")
+    error = (
+        public.RecoveryProbeFailure(recovery_failure)
+        if phase == "runtime-start-recovery"
+        else ValueError("private-proof-detail")
+    )
     monkeypatch.setitem(
         public.run.__globals__,
         "rendered",
@@ -1323,7 +1346,7 @@ def test_later_proof_failure_retains_nonterminal_candidate(
         ),
     )
     output = tmp_path / "evidence.json"
-    with pytest.raises(ValueError) as raised:
+    with pytest.raises(type(error)) as raised:
         public.run(output, tmp_path / "values.yaml")
     if phase == "snapshot-change":
         assert "changed the accepted wait snapshot" in str(raised.value)
@@ -1343,6 +1366,11 @@ def test_later_proof_failure_retains_nonterminal_candidate(
     assert report["terminalRuns"] == []
     assert not output.exists()
     assert "private-proof-detail" not in json.dumps(report)
+    if phase == "runtime-start-recovery":
+        assert report["recoveryProbeFailure"] == recovery_failure
+        assert all(
+            marker not in json.dumps(report) for marker in public.FAILURE_MARKERS
+        )
 
 
 @pytest.mark.parametrize(
@@ -1600,6 +1628,7 @@ def test_controlled_probe_timeout_collects_evidence_and_preserves_original_error
         phase="controlled-wait-failure",
         job_name=public.RESOURCE + "-failure",
         filename="controlled-failure-diagnostics.json",
+        probe_failure=None,
     )
     assert not output.exists()
 
@@ -2292,6 +2321,141 @@ def test_private_proof_executes_only_in_an_actual_ready_tested_container(
         == "root"
     )
     assert len(executed) == 1
+
+
+@pytest.mark.parametrize("unknown_type", [False, True])
+def test_recovery_cli_failure_stays_nonzero_without_private_traceback(
+    unknown_type: bool,
+) -> None:
+    """A real failing Python child emits native metadata, not messages, locals or unknown type names."""
+    program = f"""
+import runpy, sys
+namespace = runpy.run_path({str(ROOT / "tests/helm/smoke/public_workflow.py")!r})
+async def fail_probe(*args):
+    private_local = "synthetic-credential-Error"
+    try:
+        raise OSError(private_local)
+    except OSError as cause:
+        kind = type("synthetic-payload-Exception", (ValueError,), {{}}) if {unknown_type!r} else ValueError
+        raise kind("synthetic-payload-Exception") from cause
+main = namespace["main"]
+main.__globals__["runtime_start_recovery"] = fail_probe
+sys.argv = ["probe", "runtime-start-recovery", "--run-id", "root", "--sha", {TAG!r}]
+main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    records = [
+        json.loads(line.removeprefix(public.PROBE_FAILURE_PREFIX))
+        for line in result.stdout.splitlines()
+        if line.startswith(public.PROBE_FAILURE_PREFIX)
+    ]
+    assert len(records) == 1
+    record = public.validate_recovery_probe_failure(records[0], TAG, "root")
+    assert [row["errorType"] for row in record["exceptions"]] == [
+        "unrecognized" if unknown_type else "ValueError",
+        "OSError",
+    ]
+    assert max(len(row["frames"]) for row in record["exceptions"]) == 5
+    assert "Traceback" not in result.stderr
+    assert all(
+        marker not in result.stdout + result.stderr for marker in public.FAILURE_MARKERS
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", ["valid", "missing", "stale", "malformed", "zero-exit"]
+)
+def test_recovery_exec_failure_cannot_promote_output_to_success(
+    mode: str,
+    recovery_failure: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retain only correlated closed-schema metadata; failed or invalid exec output always raises."""
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("IMAGE_PREFIX", "localhost:5001/custos")
+    run_id = recovery_failure["runId"]
+    record = {
+        **recovery_failure,
+        "message": "synthetic-payload-Exception",
+        "stdout": "synthetic-credential-Error",
+    }
+    if mode == "stale":
+        record["sha"] = "b" * 40
+    output = (
+        ""
+        if mode == "missing"
+        else public.PROBE_FAILURE_PREFIX
+        + ("not-json" if mode == "malformed" else json.dumps(record))
+    )
+    pod = {
+        "metadata": {"name": "actual-workflow"},
+        "spec": {
+            "containers": [
+                {
+                    "name": "workflow-service",
+                    "image": "localhost:5001/custos/workflow-service:" + TAG,
+                }
+            ]
+        },
+        "status": {"containerStatuses": [{"name": "workflow-service", "ready": True}]},
+    }
+
+    def command(args: list[str]) -> str:
+        """Resolve the actual-image pod while requiring the recovery exec's separate checked boundary."""
+        assert "exec" not in args
+        return json.dumps(
+            {"items": [pod]}
+            if "pods" in args
+            else {"spec": {"selector": {"matchLabels": {"app": "workflow"}}}}
+        )
+
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args,
+            0 if mode == "zero-exit" else 1,
+            output,
+            "synthetic-credential-Error",
+        ),
+    )
+    with pytest.raises(public.RecoveryProbeFailure) as raised:
+        public.service_probe("workflow-service", "runtime-start-recovery", run_id, TAG)
+    diagnostic = raised.value.diagnostic
+    assert diagnostic["category"] == (
+        "exec-exit"
+        if mode == "missing"
+        else "invalid-record"
+        if mode in {"stale", "malformed"}
+        else "probe-exception"
+    )
+    assert diagnostic["commandExitCode"] == (0 if mode == "zero-exit" else 1)
+    assert diagnostic["sha"] == TAG and diagnostic["runId"] == run_id
+    assert all(
+        marker not in str(raised.value) + json.dumps(diagnostic)
+        for marker in public.FAILURE_MARKERS
+    )
+
+
+def test_recovery_exception_chain_has_a_measured_bound() -> None:
+    """Pathological cause chains cannot grow the uploaded diagnostic beyond five typed records."""
+    error: BaseException = RuntimeError("private")
+    for _ in range(8):
+        wrapper = ValueError("private")
+        wrapper.__cause__ = error
+        error = wrapper
+    record = public.recovery_probe_failure(error, TAG, "root")
+    assert len(record["exceptions"]) == 5
+    assert record["chainTruncated"] is True
+    assert "private" not in json.dumps(record)
 
 
 @pytest.mark.parametrize("outcome_status", ["failed", "succeeded"])

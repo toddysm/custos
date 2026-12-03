@@ -14,6 +14,8 @@ recovers its pending receipt with fresh providers, and verifies concurrent
 active/terminal retries retain the original runtime executions.
 Diagnostic privacy rejection happens before file/log output; CLI command
 timeouts exit nonzero with safe error metadata, never the injected command.
+Recovery probe failures retain native exception types and bounded source
+locations, never exception messages, locals or captured private command streams.
 """
 
 from __future__ import annotations
@@ -28,10 +30,12 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from contextlib import AsyncExitStack
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Final
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -45,6 +49,7 @@ REPORT_PREFIX = "PUBLIC_WORKFLOW_EVIDENCE "
 DIAGNOSTIC_PREFIX = "PUBLIC_WORKFLOW_TERMINAL "
 CANDIDATE_PREFIX = "PUBLIC_WORKFLOW_CANDIDATE "
 REQUEST_PREFIX = "PUBLIC_WORKFLOW_REQUEST "
+PROBE_FAILURE_PREFIX = "PUBLIC_WORKFLOW_PROBE_FAILURE "
 FAILURE_MARKERS = ("synthetic-credential-Error", "synthetic-payload-Exception")
 _PROOF_ERRORS: Final = (
     RuntimeError,
@@ -98,6 +103,103 @@ DIAGNOSTIC_ENVELOPE_CODES: Final[dict[str | None, frozenset[str | None]]] = {
     "dapr-error-envelope": frozenset({"ERR_DIRECT_INVOKE", "ERR_APP_CHANNEL_NIL"}),
     "workflow-error-envelope": frozenset({"workflow.workflow_runtime_unavailable"}),
 }
+PROBE_ERROR_TYPES = DIAGNOSTIC_ERROR_TYPES | {
+    "ImportError",
+    "ModuleNotFoundError",
+    "AssertionError",
+}
+
+
+class RecoveryProbeFailure(RuntimeError):
+    """Keep a validated, payload-free probe diagnostic while failing the lifecycle proof."""
+
+    def __init__(self, diagnostic: dict[str, Any]) -> None:
+        """Retain the closed-schema record validated by the runner, never private subprocess output."""
+        self.diagnostic = diagnostic
+        super().__init__(
+            "runtime recovery probe failed; see recoveryProbeFailure diagnostics"
+        )
+
+
+def recovery_probe_failure(
+    error: BaseException, sha: str, run_id: str
+) -> dict[str, Any]:
+    """Summarize at most five native exceptions and five frames each, without formatting values."""
+    exceptions: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(exceptions) < 5:
+        seen.add(id(current))
+        frames = []
+        for frame, line in traceback.walk_tb(current.__traceback__):
+            filename = Path(frame.f_code.co_filename).name
+            if filename == "<string>":
+                filename = "public_workflow.py"
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,100}\.py", filename) is None:
+                filename = "unrecognized.py"
+            function = frame.f_code.co_name
+            if re.fullmatch(r"[A-Za-z0-9_<>-]{1,100}", function) is None:
+                function = "unrecognized"
+            frames.append({"file": filename, "function": function, "line": line})
+        name = type(current).__name__
+        exceptions.append(
+            {
+                "errorType": name if name in PROBE_ERROR_TYPES else "unrecognized",
+                "frames": diagnostic_source_frames(frames[-5:]),
+            }
+        )
+        current = (
+            current.__cause__ if current.__cause__ is not None else current.__context__
+        )
+    return {
+        "sha": sha,
+        "runId": run_id,
+        "category": "probe-exception",
+        "commandExitCode": None,
+        "exceptions": exceptions,
+        "chainTruncated": current is not None,
+    }
+
+
+def validate_recovery_probe_failure(
+    value: object, sha: str, run_id: str | None
+) -> dict[str, Any]:
+    """Reject stale/malformed probe records and discard every non-schema field before persistence."""
+    if (
+        not isinstance(value, dict)
+        or value.get("sha") != sha
+        or run_id is None
+        or value.get("runId") != run_id
+        or value.get("category")
+        not in {"probe-exception", "exec-exit", "invalid-record"}
+        or type(value.get("chainTruncated")) is not bool
+        or (
+            value.get("commandExitCode") is not None
+            and type(value["commandExitCode"]) is not int
+        )
+        or not isinstance(value.get("exceptions"), list)
+        or len(value["exceptions"]) > 5
+        or (value["category"] == "probe-exception" and not value["exceptions"])
+    ):
+        raise ValueError("invalid or stale recovery probe diagnostic")
+    exceptions: list[dict[str, Any]] = []
+    for row in value["exceptions"]:
+        if not isinstance(row, dict) or row.get("errorType") not in PROBE_ERROR_TYPES:
+            raise ValueError("invalid recovery probe exception")
+        exceptions.append(
+            {
+                "errorType": row["errorType"],
+                "frames": diagnostic_source_frames(row.get("frames")),
+            }
+        )
+    return {
+        "sha": sha,
+        "runId": run_id,
+        "category": value["category"],
+        "commandExitCode": value.get("commandExitCode"),
+        "exceptions": exceptions,
+        "chainTruncated": value["chainTruncated"],
+    }
 
 
 def workflow_document() -> dict[str, Any]:
@@ -1102,27 +1204,56 @@ def service_probe(service: str, phase: str, run_id: str, sha: str) -> dict[str, 
     if not candidates:
         raise RuntimeError("no ready actual proof container at the tested image")
     pod = min(candidates, key=lambda row: row["metadata"]["name"])
-    logs = smoke.command(
-        [
-            "kubectl",
-            "-n",
-            namespace,
-            "exec",
-            pod["metadata"]["name"],
-            "-c",
-            service,
-            "--",
-            "python",
-            "-c",
-            Path(__file__).read_text(),
-            phase,
-            "--run-id",
-            run_id,
-            "--sha",
-            sha,
-        ],
-        timeout=150,
-    )
+    args = [
+        "kubectl",
+        "-n",
+        namespace,
+        "exec",
+        pod["metadata"]["name"],
+        "-c",
+        service,
+        "--",
+        "python",
+        "-c",
+        Path(__file__).read_text(),
+        phase,
+        "--run-id",
+        run_id,
+        "--sha",
+        sha,
+    ]
+    if phase == "runtime-start-recovery":
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=150, check=False
+        )
+        records = [
+            line.removeprefix(PROBE_FAILURE_PREFIX)
+            for line in result.stdout.splitlines()
+            if line.startswith(PROBE_FAILURE_PREFIX)
+        ]
+        if result.returncode or records:
+            diagnostic = {
+                "sha": sha,
+                "runId": run_id,
+                "category": "exec-exit",
+                "commandExitCode": result.returncode,
+                "exceptions": [],
+                "chainTruncated": False,
+            }
+            if records:
+                try:
+                    if len(records) != 1:
+                        raise ValueError("ambiguous recovery probe diagnostics")
+                    diagnostic = validate_recovery_probe_failure(
+                        json.loads(records[0]), sha, run_id
+                    )
+                    diagnostic["commandExitCode"] = result.returncode
+                except (TypeError, ValueError):
+                    diagnostic["category"] = "invalid-record"
+            raise RecoveryProbeFailure(diagnostic)
+        logs = result.stdout
+    else:
+        logs = smoke.command(args, timeout=150)
     report = read_report(logs, sha)
     if report.get("runId") != run_id:
         raise ValueError("private proof returned a different run")
@@ -1286,6 +1417,7 @@ def collect_failure_diagnostics(
     phase: str = "public-execution",
     job_name: str = RESOURCE,
     filename: str = "public-workflow-diagnostics.json",
+    probe_failure: dict[str, Any] | None = None,
 ) -> None:
     """Retain safe all-phase failure evidence, including known nonterminal candidates.
 
@@ -1296,6 +1428,8 @@ def collect_failure_diagnostics(
     ordinary lifecycle diagnostics.
     The selected owned Job provides candidate
     correlation; candidate identity alone is not terminal or successful proof.
+    A recovery probe's closed-schema exception record retains its failed exec
+    status without exposing the private stdout/stderr captured by the runner.
     """
     import runtime as smoke
 
@@ -1316,6 +1450,10 @@ def collect_failure_diagnostics(
         "dependencyFailures": [],
         "collectionErrors": [],
     }
+    if probe_failure is not None:
+        report["recoveryProbeFailure"] = validate_recovery_probe_failure(
+            probe_failure, sha, run_id
+        )
     candidates: dict[str, dict[str, Any]] = {}
 
     def retain_candidate(record: object, *, terminal: bool) -> None:
@@ -1984,7 +2122,7 @@ def run(output: Path, values: Path, *, controlled_failure: bool = False) -> None
             raise ValueError("public proof did not confirm terminal cancellation")
         report["publicCancellationReadback"] = True
         output.write_text(json.dumps(report, indent=2))
-    except _PROOF_ERRORS:
+    except _PROOF_ERRORS as failure:
         try:
             collect_failure_diagnostics(
                 output,
@@ -1993,6 +2131,11 @@ def run(output: Path, values: Path, *, controlled_failure: bool = False) -> None
                 phase=phase,
                 job_name=job_name,
                 filename=diagnostic_filename,
+                probe_failure=(
+                    failure.diagnostic
+                    if isinstance(failure, RecoveryProbeFailure)
+                    else None
+                ),
             )
         except _PROOF_ERRORS as exc:
             print(
@@ -2078,6 +2221,22 @@ def main() -> None:
             elif args.phase == "runtime-wait":
                 report = asyncio.run(runtime_waiting(args.run_id, args.sha))
             elif args.phase == "runtime-start-recovery":
+
+                def report_probe_failure(
+                    _error_type: type[BaseException],
+                    error: BaseException,
+                    _tb: TracebackType | None,
+                ) -> None:
+                    """Report only native exception metadata; Python retains its failing exit status."""
+                    print(
+                        PROBE_FAILURE_PREFIX
+                        + json.dumps(
+                            recovery_probe_failure(error, args.sha, args.run_id)
+                        ),
+                        flush=True,
+                    )
+
+                sys.excepthook = report_probe_failure
                 report = asyncio.run(runtime_start_recovery(args.run_id, args.sha))
             elif args.phase == "fail-wait":
                 report = asyncio.run(controlled_wait_failure(args.run_id, args.sha))
