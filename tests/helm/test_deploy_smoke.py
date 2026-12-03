@@ -2328,20 +2328,23 @@ def test_private_proof_executes_only_in_an_actual_ready_tested_container(
     assert len(executed) == 1
 
 
-@pytest.mark.parametrize("unknown_type", [False, True])
+@pytest.mark.parametrize("failure", ["known", "unknown-type", "missing-grpc"])
 def test_recovery_cli_failure_stays_nonzero_without_private_traceback(
-    unknown_type: bool,
+    failure: str,
 ) -> None:
-    """A real failing Python child emits native metadata, not messages, locals or unknown type names."""
+    """A failing child retains native metadata even when the exception hook cannot import gRPC."""
     program = f"""
 import runpy, sys
 namespace = runpy.run_path({str(ROOT / "tests/helm/smoke/public_workflow.py")!r})
 async def fail_probe(*args):
     private_local = "synthetic-credential-Error"
+    if {failure == "missing-grpc"!r}:
+        sys.modules["grpc"] = None
+        import grpc
     try:
         raise OSError(private_local)
     except OSError as cause:
-        kind = type("synthetic-payload-Exception", (ValueError,), {{}}) if {unknown_type!r} else ValueError
+        kind = type("synthetic-payload-Exception", (ValueError,), {{}}) if {failure == "unknown-type"!r} else ValueError
         raise kind("synthetic-payload-Exception") from cause
 main = namespace["main"]
 main.__globals__["runtime_start_recovery"] = fail_probe
@@ -2363,12 +2366,15 @@ main()
     ]
     assert len(records) == 1
     record = public.validate_recovery_probe_failure(records[0], TAG, "root")
-    assert [row["errorType"] for row in record["exceptions"]] == [
-        "unrecognized" if unknown_type else "ValueError",
-        "OSError",
-    ]
+    assert [row["errorType"] for row in record["exceptions"]] == (
+        ["ModuleNotFoundError"]
+        if failure == "missing-grpc"
+        else ["unrecognized" if failure == "unknown-type" else "ValueError", "OSError"]
+    )
+    assert all(row["grpcStatus"] is None for row in record["exceptions"])
     assert 0 < max(len(row["frames"]) for row in record["exceptions"]) <= 5
     assert "Traceback" not in result.stderr
+    assert "Error in sys.excepthook" not in result.stderr
     assert all(
         marker not in result.stdout + result.stderr for marker in public.FAILURE_MARKERS
     )
@@ -2599,7 +2605,8 @@ main()
             )
         if "logs" in args and pod_name in args:
             assert errors == "replace"
-            assert "--tail=200" in args and "--limit-bytes=65536" in args
+            assert not any(arg.startswith("--tail") for arg in args)
+            assert "--limit-bytes=65536" in args
             assert "--since-time=" + context["startedAt"] in args
             return (
                 f"{context['failedAt'].replace('+00:00', 'Z')}"
@@ -2645,7 +2652,8 @@ main()
 
 
 @pytest.mark.parametrize(
-    "mode", ["wrong-instance", "old", "bad-time", "unknown-status", "bounded"]
+    "mode",
+    ["wrong-instance", "old", "bad-time", "unknown-status", "no-status", "bounded"],
 )
 def test_recovery_sidecar_rejects_uncorrelated_or_private_text(mode: str) -> None:
     """A nearby status or arbitrary message is not attributable; matched output stays within five enums."""
@@ -2671,10 +2679,39 @@ def test_recovery_sidecar_rejects_uncorrelated_or_private_text(mode: str) -> Non
     logs = (
         f"{timestamp} instance={target} rpc error: code = {code} desc = {public.FAILURE_MARKERS[0]}\n"
     ) * 9
+    if mode == "no-status":
+        logs = f"{timestamp} instance={target} processing workflow\n"
     result = public.recovery_sidecar_records(logs, context)
     assert result["status"] == ("captured" if mode == "bounded" else "uncorrelated")
     assert len(result["records"]) == (5 if mode == "bounded" else 0)
+    if mode in {"no-status", "unknown-status"}:
+        assert result["reason"] == "no-status-match"
     assert not any(marker in json.dumps(result) for marker in public.FAILURE_MARKERS)
+
+
+@pytest.mark.parametrize("limit", ["lines", "bytes"])
+def test_recovery_sidecar_preserves_earliest_bounded_window(limit: str) -> None:
+    """Later log volume must neither displace the initial failure nor extend the local scan bounds."""
+    run_id = "00000000-0000-5000-8000-000000000000"
+    context = {
+        "name": "initial-state-read",
+        "instanceRole": "waiting",
+        "instanceId": run_id,
+        "startedAt": "2026-12-03T03:00:00.000000+00:00",
+        "failedAt": "2026-12-03T03:00:01.000000+00:00",
+    }
+    prefix = f"2026-12-03T03:00:00.500000Z instance={run_id}"
+    first = (
+        f"{prefix} rpc error: code = Unavailable desc = {public.FAILURE_MARKERS[0]}\n"
+    )
+    noise = "later unrelated log\n" * 200 if limit == "lines" else "x" * 65536 + "\n"
+    late = f"{prefix} rpc error: code = PermissionDenied\n"
+    result = public.recovery_sidecar_records(first + noise + late, context)
+    assert result["status"] == "captured"
+    assert result["records"] == [
+        {"timestamp": "2026-12-03T03:00:00.500000+00:00", "grpcStatus": "UNAVAILABLE"}
+    ]
+    assert public.FAILURE_MARKERS[0] not in json.dumps(result)
 
 
 def test_recovery_sidecar_command_failure_is_explicit(

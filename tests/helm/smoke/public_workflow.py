@@ -239,8 +239,13 @@ class RecoveryProbeFailure(RuntimeError):
 def recovery_probe_failure(
     error: BaseException, sha: str, run_id: str
 ) -> dict[str, Any]:
-    """Keep up to four first-party frames plus the leaf, native status and the failing operation."""
-    import grpc
+    """Keep bounded frames and native status; missing gRPC must not hide an import failure."""
+    try:
+        import grpc
+    except ImportError:
+        grpc_available = False
+    else:
+        grpc_available = True
 
     exceptions: list[dict[str, Any]] = []
     operation = None
@@ -270,7 +275,11 @@ def recovery_probe_failure(
         if frames and frames[-1] not in selected:
             selected.append(frames[-1])
         status = None
-        if isinstance(current, grpc.RpcError) and isinstance(current, grpc.Call):
+        if (
+            grpc_available
+            and isinstance(current, grpc.RpcError)
+            and isinstance(current, grpc.Call)
+        ):
             code = current.code()
             if isinstance(code, grpc.StatusCode):
                 status = code.name
@@ -1669,7 +1678,7 @@ def recovery_sidecar_records(logs: str, operation: dict[str, Any]) -> dict[str, 
     )
     records: list[dict[str, Any]] = []
     matched_instance = False
-    for line in logs[-65536:].splitlines():
+    for line in logs[:65536].splitlines()[:200]:
         timestamp, separator, content = line.partition(" ")
         if not separator or instance.search(content) is None:
             continue
@@ -1697,11 +1706,7 @@ def recovery_sidecar_records(logs: str, operation: dict[str, Any]) -> dict[str, 
         "status": "captured" if records else "uncorrelated",
         "reason": None
         if records
-        else (
-            "unsupported-status-format"
-            if matched_instance
-            else "no-instance-time-match"
-        ),
+        else ("no-status-match" if matched_instance else "no-instance-time-match"),
         "records": records,
     }
 
@@ -1738,7 +1743,6 @@ def recovery_sidecar_diagnostics(probe: dict[str, Any]) -> dict[str, Any]:
                 "daprd",
                 "--timestamps=true",
                 "--since-time=" + operation["startedAt"],
-                "--tail=200",
                 "--limit-bytes=65536",
             ],
             errors="replace",
