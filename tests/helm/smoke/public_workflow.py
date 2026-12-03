@@ -9,6 +9,9 @@ cancellation and the Workflow container's production client to confirm runtime
 termination; neither private authority is given to the public client. An opt-in
 controlled invalid-event proof retains failed-step diagnostics separately from
 ordinary lifecycle success and the SDK's public status projection.
+The ordinary proof also loses one real completed start's acknowledgement,
+recovers its pending receipt with fresh providers, and verifies concurrent
+active/terminal retries retain the original runtime executions.
 Diagnostic privacy rejection happens before file/log output; CLI command
 timeouts exit nonzero with safe error metadata, never the injected command.
 """
@@ -27,6 +30,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Final
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -584,6 +588,220 @@ async def runtime_waiting(run_id: str, sha: str) -> dict[str, Any]:
         "runId": run_id,
         "liveWaitVerified": True,
         "acceptedInputHash": snapshot,
+    }
+
+
+async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
+    """Lose a real completed start's acknowledgement, then recover with fresh production providers.
+
+    The runner invokes this inside the actual Workflow container. Only the
+    response-loss seam is controlled; PostgreSQL, Catalog/Auth, scheduling,
+    worker execution and subsequent runtime reads are real. This trusted probe
+    calls the starter directly with the synthetic fixture identity; it is not
+    additional public-boundary authentication evidence. It never rewrites a
+    receipt or snapshot, purges runtime history, or starts a second worker.
+    """
+    from custos_callctx.execution import load_execution_bindings
+    from custos_spl.ids import WorkspaceId
+    from custos_workflow.app import _resolve_run_components
+    from custos_workflow.call_context import CallContext
+    from custos_workflow.providers import RunComponents
+    from custos_workflow.runs import RunInput
+    from custos_workflow.runs.errors import WorkflowRuntimeUnavailableError
+    from custos_workflow.runs.ids import derive_run_id
+    from custos_workflow.runs.model import TERMINAL_STATUSES
+    from custos_workflow.runs.orchestrator import WORKFLOW_NAME
+    from custos_workflow.runs.public_start import PublicRunStarter
+    from custos_workflow.runtime._common import (
+        GetRunStateRequest,
+        RunState,
+        RunStatus,
+        ScheduleWorkflowRequest,
+    )
+    from custos_workflow.runtime.dapr import WorkflowClient
+    from custos_workflow.validator import idempotency_ttl_from_env
+
+    class LostStartAck(WorkflowClient):
+        """Discard exactly one response after the real worker has completed the accepted run."""
+
+        completed: RunState | None = None
+
+        async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
+            """Keep metadata unreconciled so recovery must actually retry terminal scheduling."""
+            result = await super().schedule_new_workflow(request)
+            async with asyncio.timeout(60):
+                while True:
+                    state = await self.get_workflow_state(GetRunStateRequest(result))
+                    if state is not None and state.status == RunStatus.COMPLETED:
+                        self.completed = state
+                        raise OSError(
+                            "controlled loss of accepted start acknowledgement"
+                        )
+                    if state is not None and state.status in {
+                        RunStatus.FAILED,
+                        RunStatus.TERMINATED,
+                    }:
+                        raise RuntimeError(
+                            "recovery fixture did not complete successfully"
+                        )
+                    await asyncio.sleep(0.25)
+
+    bindings = load_execution_bindings(os.environ)
+    if bindings is None:
+        raise RuntimeError("recovery proof requires the actual execution registry")
+    key = "public-recovery-proof-" + sha
+    recovered_id = str(derive_run_id(WORKSPACE, key))
+    context = CallContext(WORKSPACE, OPERATOR)
+    async with AsyncExitStack() as cleanup:
+
+        async def starter() -> tuple[PublicRunStarter, RunComponents]:
+            """Open independent production stores/clients without running another worker."""
+            components, pool, detail = await _resolve_run_components(None)
+            if pool is not None:
+                cleanup.push_async_callback(pool.aclose)
+            if components.dapr_http_client is not None:
+                cleanup.push_async_callback(components.dapr_http_client.aclose)
+            if not isinstance(components.workflow_client, WorkflowClient):
+                raise TypeError("recovery proof requires the production Dapr client")
+            cleanup.push_async_callback(components.workflow_client.aclose)
+            if detail is not None or components.trigger_delivery_controller is None:
+                raise RuntimeError(
+                    "recovery proof requires actual durable production wiring"
+                )
+            return (
+                PublicRunStarter(
+                    bindings,
+                    components.trigger_delivery_controller,
+                    components.start_run_validator,
+                    idempotency_ttl_from_env(),
+                ),
+                components,
+            )
+
+        first, components = await starter()
+        active = await components.workflow_client.get_workflow_state(
+            GetRunStateRequest(run_id)
+        )
+        active_saved = await first.delivery.provider.get_workflow_start(
+            WorkspaceId(WORKSPACE), run_id
+        )
+        if active is None or active.status != RunStatus.RUNNING or active_saved is None:
+            raise RuntimeError(
+                "active retry proof requires the actual running public wait"
+            )
+        active_input = RunInput.from_dict(json.loads(active_saved.input_json))
+        if not active_input.runtime_execution_id:
+            raise ValueError(
+                "running public wait has no persisted runtime execution ID"
+            )
+        active_request = ScheduleWorkflowRequest(
+            workflow=WORKFLOW_NAME,
+            instance_id=run_id,
+            input=active_input.to_dict(),
+            preserve_existing=True,
+            execution_id=active_input.runtime_execution_id,
+        )
+        await asyncio.gather(
+            components.workflow_client.schedule_new_workflow(active_request),
+            components.workflow_client.schedule_new_workflow(active_request),
+        )
+        if (
+            await components.workflow_client.get_workflow_state(
+                GetRunStateRequest(run_id)
+            )
+            != active
+        ):
+            raise RuntimeError(
+                "same-execution retry changed the active runtime instance"
+            )
+        lossy = LostStartAck()
+        cleanup.push_async_callback(lossy.aclose)
+        first.delivery.runtime = lossy
+        try:
+            await first.start(WORKSPACE, f"{WORKSPACE}/{WORKFLOW}@1", {}, key, context)
+        except WorkflowRuntimeUnavailableError:
+            if lossy.completed is None:
+                raise RuntimeError(
+                    "start failed before the controlled acknowledgement loss"
+                ) from None
+        else:
+            raise RuntimeError("controlled lost acknowledgement was not surfaced")
+        before = lossy.completed
+        if before is None or before.instance_id != recovered_id:
+            raise RuntimeError("lost acknowledgement has no actual completed execution")
+        recovered, components = await starter()
+        provider = recovered.delivery.provider
+        saved = await provider.get_workflow_start(WorkspaceId(WORKSPACE), recovered_id)
+        current = await components.run_store.get_run(
+            WORKSPACE, derive_run_id(WORKSPACE, key)
+        )
+        receipt = await provider.get_delivery(
+            WorkspaceId(WORKSPACE), "workflow-start", recovered_id
+        )
+        if (
+            saved is None
+            or current is None
+            or current.status in TERMINAL_STATUSES
+            or receipt is None
+            or receipt.completed
+        ):
+            raise RuntimeError(
+                "proof must recover pending acceptance, not a completed receipt"
+            )
+        accepted = RunInput.from_dict(json.loads(saved.input_json))
+        if not accepted.runtime_execution_id:
+            raise ValueError(
+                "actual accepted start has no persisted runtime execution identity"
+            )
+        result, replayed = await recovered.start(
+            WORKSPACE, f"{WORKSPACE}/{WORKFLOW}@1", {}, key, context
+        )
+        if not replayed or str(result.run_id) != recovered_id:
+            raise RuntimeError(
+                "fresh production starter did not recover the original run"
+            )
+        request = ScheduleWorkflowRequest(
+            workflow=WORKFLOW_NAME,
+            instance_id=recovered_id,
+            input=accepted.to_dict(),
+            preserve_existing=True,
+            execution_id=accepted.runtime_execution_id,
+        )
+        await asyncio.gather(
+            components.workflow_client.schedule_new_workflow(request),
+            components.workflow_client.schedule_new_workflow(request),
+        )
+        for _ in range(12):
+            observed = await components.workflow_client.get_workflow_state(
+                GetRunStateRequest(recovered_id)
+            )
+            if observed != before:
+                raise RuntimeError(
+                    "same-execution retry changed the completed runtime instance"
+                )
+            await asyncio.sleep(0.25)
+        if (
+            await provider.get_workflow_start(WorkspaceId(WORKSPACE), recovered_id)
+            != saved
+        ):
+            raise RuntimeError("recovery changed the immutable accepted snapshot")
+        receipt = await provider.get_delivery(
+            WorkspaceId(WORKSPACE), "workflow-start", recovered_id
+        )
+        if receipt is None or not receipt.completed:
+            raise RuntimeError("recovery did not complete the original pending receipt")
+    return {
+        "sha": sha,
+        "runId": run_id,
+        "recoveredRunId": recovered_id,
+        "lostStartAckRecoveryVerified": True,
+        "activeConcurrentRetryVerified": True,
+        "terminalConcurrentRetryVerified": True,
+        "freshProductionProvidersVerified": True,
+        "acceptedInputUnchanged": True,
+        "acceptedInputHash": hashlib.sha256(saved.input_json.encode()).hexdigest(),
+        "observationSeconds": 3,
+        "fullReceiverCertification": False,
     }
 
 
@@ -1714,6 +1932,20 @@ def run(output: Path, values: Path, *, controlled_failure: bool = False) -> None
                 "Controlled failed-step diagnostics verified; original 503 cause remains unknown."
             )
             return
+        phase = "runtime-start-recovery"
+        recovery = service_probe("workflow-service", phase, run_id, sha)
+        if any(
+            recovery.get(field) is not True
+            for field in (
+                "lostStartAckRecoveryVerified",
+                "activeConcurrentRetryVerified",
+                "terminalConcurrentRetryVerified",
+                "freshProductionProvidersVerified",
+                "acceptedInputUnchanged",
+            )
+        ):
+            raise ValueError("actual runtime start recovery proof is incomplete")
+        report["startRecovery"] = recovery
         for service, probe_phase, field in (
             ("trigger-service", "cancel", "privateCancellationVerified"),
             ("workflow-service", "runtime-state", "runtimeTerminationVerified"),
@@ -1795,6 +2027,7 @@ def main() -> None:
             "cancel",
             "runtime-state",
             "runtime-wait",
+            "runtime-start-recovery",
             "diagnose",
             "readback",
             "failure-readback",
@@ -1821,6 +2054,7 @@ def main() -> None:
         "cancel",
         "runtime-state",
         "runtime-wait",
+        "runtime-start-recovery",
         "diagnose",
         "readback",
         "failure-readback",
@@ -1843,6 +2077,8 @@ def main() -> None:
                 report = asyncio.run(runtime_diagnostics(args.run_id, args.sha))
             elif args.phase == "runtime-wait":
                 report = asyncio.run(runtime_waiting(args.run_id, args.sha))
+            elif args.phase == "runtime-start-recovery":
+                report = asyncio.run(runtime_start_recovery(args.run_id, args.sha))
             elif args.phase == "fail-wait":
                 report = asyncio.run(controlled_wait_failure(args.run_id, args.sha))
             else:

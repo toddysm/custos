@@ -32,7 +32,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeVar
+
+import grpc
+from dapr.clients.grpc.interceptors import DaprClientTimeoutInterceptor
+from dapr.conf import settings
+from dapr.conf.helpers import GrpcEndpoint
 
 # The Dapr SDK is import-safe (no sidecar connection at import time);
 # we import the symbols we need at module load to keep type annotations
@@ -52,6 +57,9 @@ from dapr.ext.workflow import (
 from dapr.ext.workflow import (
     when_any as _dapr_when_any,
 )
+from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
+from dapr.ext.workflow._durabletask.internal.protos import CreateInstanceRequest
+from dapr.ext.workflow.util import getAddress
 
 from custos_workflow.runtime._common import (
     GetRunStateRequest,
@@ -75,6 +83,7 @@ if TYPE_CHECKING:
     from datetime import datetime, timedelta
 
     from dapr.ext.workflow.workflow_state import WorkflowState
+    from grpc import _CallFuture
 
     from custos_workflow.clients.activity_runtime import ActivityRuntimeClient
     from custos_workflow.clients.connector import ConnectorClient
@@ -438,6 +447,28 @@ class WorkflowRuntime:
 # Workflow client
 # ---------------------------------------------------------------------------
 
+_Response = TypeVar("_Response")
+
+
+class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
+    """Supply the persisted start identity missing from the pinned SDK's public API."""
+
+    def __init__(self, execution_id: str) -> None:
+        """Bind this short-lived scheduling channel to one accepted execution."""
+        self.execution_id = execution_id
+
+    def intercept_unary_unary(
+        self,
+        continuation: Callable[[grpc.ClientCallDetails, Any], _CallFuture[_Response]],
+        client_call_details: grpc.ClientCallDetails,
+        request: Any,
+    ) -> _CallFuture[_Response]:
+        """Set the actual protobuf field, not the SDK's deprecated no-op reuse policy."""
+        if not isinstance(request, CreateInstanceRequest):
+            raise TypeError("preserved-start channel only accepts workflow creation")
+        request.executionId.value = self.execution_id
+        return continuation(client_call_details, request)
+
 
 class WorkflowClient:
     """Async-friendly wrapper around :class:`dapr.ext.workflow.DaprWorkflowClient`.
@@ -459,30 +490,46 @@ class WorkflowClient:
         return self._client
 
     async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
-        """Schedule a new workflow run and return the resulting ``instance_id``."""
+        """Schedule work, using Dapr's atomic same-execution retry for preserved starts.
 
-        client = self._ensure_client()
+        Preserved calls require an execution ID from the immutable accepted
+        snapshot. Dapr >=1.18.6 retains that execution on both active and terminal
+        retries while its history is retained. The pinned SDK drops reuse policy,
+        so its supported interceptor hook supplies the missing protobuf field.
+        The authenticated scheduling channel is closed even when the RPC fails.
+        """
+        if request.preserve_existing and (not request.instance_id or not request.execution_id):
+            raise ValueError("preserved start requires instance and persisted execution IDs")
+        ordinary_client = None if request.preserve_existing else self._ensure_client()
 
         def _call() -> str:
+            """Keep synchronous SDK calls and channel ownership off the event loop."""
             if request.preserve_existing:
-                from dapr.ext.workflow._durabletask.client import (
-                    OrchestrationIdReuseAction,
-                    OrchestrationStatus,
-                    WorkflowIdReusePolicy,
+                assert request.execution_id is not None
+                endpoint = GrpcEndpoint(getAddress())
+                metadata = (
+                    [("dapr-api-token", settings.DAPR_API_TOKEN)]
+                    if settings.DAPR_API_TOKEN
+                    else None
                 )
-
-                policy = WorkflowIdReusePolicy(
-                    action=OrchestrationIdReuseAction.IGNORE,
-                    operation_status=list(OrchestrationStatus),
+                client = TaskHubGrpcClient(
+                    host_address=endpoint.endpoint,
+                    secure_channel=endpoint.tls,
+                    metadata=metadata,
+                    interceptors=[
+                        _StartExecutionId(request.execution_id),
+                        DaprClientTimeoutInterceptor(),
+                    ],
                 )
-                return client.schedule_new_workflow(
-                    request.workflow,
-                    input=request.input,
-                    instance_id=request.instance_id,
-                    start_at=request.start_at,
-                    reuse_id_policy=policy,
-                )
-            return client.schedule_new_workflow(
+                with client:
+                    return client.schedule_new_orchestration(
+                        request.workflow,  # type: ignore[arg-type, unused-ignore]
+                        input=request.input,
+                        instance_id=request.instance_id,
+                        start_at=request.start_at,
+                    )
+            assert ordinary_client is not None
+            return ordinary_client.schedule_new_workflow(
                 request.workflow,  # type: ignore[arg-type, unused-ignore]
                 input=request.input,
                 instance_id=request.instance_id,

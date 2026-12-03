@@ -1249,6 +1249,7 @@ def test_terminal_candidate_logs_only_identity_and_status(
     "phase",
     [
         "runtime-wait",
+        "runtime-start-recovery",
         "private-cancellation",
         "runtime-state",
         "public-readback",
@@ -1300,6 +1301,11 @@ def test_later_proof_failure_retains_nonterminal_candidate(
         return {
             "privateCancellationVerified": True,
             "runtimeTerminationVerified": True,
+            "lostStartAckRecoveryVerified": True,
+            "activeConcurrentRetryVerified": True,
+            "terminalConcurrentRetryVerified": True,
+            "freshProductionProvidersVerified": True,
+            "acceptedInputUnchanged": True,
             "acceptedInputHash": ("b" if phase == "snapshot-change" else "a") * 64,
         }
 
@@ -1337,6 +1343,92 @@ def test_later_proof_failure_retains_nonterminal_candidate(
     assert report["terminalRuns"] == []
     assert not output.exists()
     assert "private-proof-detail" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        None,
+        "lostStartAckRecoveryVerified",
+        "activeConcurrentRetryVerified",
+        "terminalConcurrentRetryVerified",
+        "freshProductionProvidersVerified",
+        "acceptedInputUnchanged",
+    ],
+)
+def test_runtime_recovery_evidence_requires_all_actual_effects(
+    missing: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A successful Job cannot certify recovery with an incomplete runtime-effects report."""
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    monkeypatch.setenv("IMAGE_PREFIX", "localhost:5001/custos")
+    run_id = "00000000-0000-5000-8000-000000000000"
+    initial = {
+        "sha": TAG,
+        "runId": "completed-pure-workflow",
+        "cancellationRunId": run_id,
+        "publicWorkflowCompleted": True,
+        "publicReadbackVerified": True,
+        "fullReceiverCertification": False,
+    }
+    recovery = {
+        "lostStartAckRecoveryVerified": True,
+        "activeConcurrentRetryVerified": True,
+        "terminalConcurrentRetryVerified": True,
+        "freshProductionProvidersVerified": True,
+        "acceptedInputUnchanged": True,
+    }
+    if missing is not None:
+        recovery.pop(missing)
+    monkeypatch.setitem(
+        public.run.__globals__,
+        "rendered",
+        lambda _: [{"kind": "Pod", "metadata": {"name": "custos-smoke-test"}}],
+    )
+    monkeypatch.setitem(
+        public.run.__globals__, "client_job", lambda *args, **kwargs: kwargs
+    )
+    monkeypatch.setitem(public.run.__globals__, "wait_job", lambda _: None)
+    monkeypatch.setitem(
+        public.run.__globals__,
+        "collect_failure_diagnostics",
+        lambda *args, **kwargs: None,
+    )
+
+    def probe(service: str, phase: str, candidate: str, sha: str) -> dict[str, Any]:
+        """Expose independently selected effects, never replace incomplete recovery with readiness."""
+        assert candidate == run_id and sha == TAG
+        if phase == "runtime-start-recovery":
+            return recovery
+        return {
+            "liveWaitVerified": True,
+            "privateCancellationVerified": True,
+            "runtimeTerminationVerified": True,
+            "acceptedInputHash": "a" * 64,
+        }
+
+    def command(args: list[str]) -> str:
+        """Return the matching public lifecycle or terminal readback, not a recovery assertion."""
+        report = (
+            {"sha": TAG, "runId": run_id, "publicCancellationReadback": True}
+            if args[-1].endswith("-readback")
+            else initial
+        )
+        return public.REPORT_PREFIX + json.dumps(report)
+
+    monkeypatch.setitem(public.run.__globals__, "service_probe", probe)
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    output = tmp_path / "evidence.json"
+    if missing is not None:
+        with pytest.raises(ValueError, match="recovery proof is incomplete"):
+            public.run(output, tmp_path / "values.yaml")
+        assert not output.exists()
+    else:
+        public.run(output, tmp_path / "values.yaml")
+        report = json.loads(output.read_text())
+        assert report["startRecovery"] == recovery
+        assert report["fullReceiverCertification"] is False
 
 
 @pytest.mark.parametrize("ttl_seconds", [300, 299])

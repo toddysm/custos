@@ -14,18 +14,25 @@ exercise three guarantees:
    :class:`dapr.ext.workflow.WorkflowRuntime` and respects the
    idempotent start / shutdown contract.
 
-The underlying SDK is swapped with :class:`unittest.mock.MagicMock`
-fakes so the test suite remains hermetic.
+Lifecycle delegation uses SDK doubles. Durable-start tests instead send the
+actual installed SDK request to a loopback gRPC recorder; they do not certify
+a deployed Dapr runtime.
 """
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
+import grpc
 import pytest
+from dapr.conf import settings
 from dapr.ext.workflow import WorkflowStatus
+from dapr.ext.workflow._durabletask.internal import protos as workflow_pb
 
 from custos_workflow.runtime import (
     GetRunStateRequest,
@@ -128,29 +135,103 @@ async def test_get_workflow_state_returns_none_when_sdk_returns_none() -> None:
     inner.get_workflow_state.assert_called_once_with("missing", fetch_payloads=True)
 
 
-async def test_versioned_start_preserves_existing_instances_in_every_status() -> None:
-    """Verify the actual SDK policy object includes completed instances, not only active ones."""
-    from dapr.ext.workflow._durabletask.client import (
-        OrchestrationIdReuseAction,
-        OrchestrationStatus,
-        WorkflowIdReusePolicy,
-    )
+@pytest.fixture
+def start_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[list[tuple[Any, tuple[tuple[str, str | bytes], ...]]]]:
+    """Record actual SDK protobufs and authentication on an owned loopback-only server."""
+    requests: list[tuple[Any, tuple[tuple[str, str | bytes], ...]]] = []
 
-    inner = MagicMock()
-    inner.schedule_new_workflow.return_value = "stable-id"
-    client = WorkflowClient(client=inner)
-    assert (
-        await client.schedule_new_workflow(
-            ScheduleWorkflowRequest(
-                workflow="workflow", instance_id="stable-id", preserve_existing=True
+    def record(request: Any, context: grpc.ServicerContext) -> Any:
+        """Acknowledge the real wire request without modeling runtime deduplication."""
+        requests.append((request, tuple(context.invocation_metadata())))
+        return workflow_pb.CreateInstanceResponse(instanceId=request.instanceId)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        server = grpc.server(executor)
+        server.add_generic_rpc_handlers(
+            (
+                grpc.method_handlers_generic_handler(
+                    "TaskHubSidecarService",
+                    {
+                        "StartInstance": grpc.unary_unary_rpc_method_handler(
+                            record,
+                            request_deserializer=workflow_pb.CreateInstanceRequest.FromString,
+                            response_serializer=workflow_pb.CreateInstanceResponse.SerializeToString,
+                        )
+                    },
+                ),
             )
         )
-        == "stable-id"
-    )
-    policy = inner.schedule_new_workflow.call_args.kwargs["reuse_id_policy"]
-    assert isinstance(policy, WorkflowIdReusePolicy)
-    assert policy.action is OrchestrationIdReuseAction.IGNORE
-    assert set(policy.operation_status) == set(OrchestrationStatus)
+        port = server.add_insecure_port("127.0.0.1:0")
+        assert port
+        monkeypatch.setattr(settings, "DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
+        monkeypatch.setattr(settings, "DAPR_API_TOKEN", "synthetic-sidecar-token")
+        monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", "5")
+        server.start()
+        try:
+            yield requests
+        finally:
+            server.stop(0).wait(timeout=5)
+
+
+async def test_versioned_start_sends_stable_execution_identity_through_actual_sdk(
+    start_requests: list[tuple[Any, tuple[tuple[str, str | bytes], ...]]],
+) -> None:
+    """Fresh adapters send the saved execution ID and unchanged inputs through the real SDK."""
+    for instance in ("stable-id", "stable-id", "other-id"):
+        client = WorkflowClient()
+        try:
+            assert (
+                await client.schedule_new_workflow(
+                    ScheduleWorkflowRequest(
+                        workflow="workflow",
+                        instance_id=instance,
+                        input={"accepted": "snapshot"},
+                        preserve_existing=True,
+                        execution_id="accepted-execution-" + instance,
+                    )
+                )
+                == instance
+            )
+        finally:
+            await client.aclose()
+    requests = [request for request, _ in start_requests]
+    assert len(requests) == 3
+    execution_ids = [request.executionId.value for request in requests]
+    assert execution_ids[0]
+    assert execution_ids[0] == execution_ids[1]
+    assert execution_ids[0] != execution_ids[2]
+    assert execution_ids == [
+        "accepted-execution-stable-id",
+        "accepted-execution-stable-id",
+        "accepted-execution-other-id",
+    ]
+    assert all(request.name == "workflow" for request in requests)
+    assert all(json.loads(request.input.value) == {"accepted": "snapshot"} for request in requests)
+    assert all(("dapr-api-token", "synthetic-sidecar-token") in meta for _, meta in start_requests)
+
+
+@pytest.mark.parametrize(
+    "instance_id,execution_id", [(None, "saved-execution"), ("saved-instance", None)]
+)
+async def test_versioned_start_requires_explicit_instance_identity(
+    instance_id: str | None, execution_id: str | None
+) -> None:
+    """Missing persisted identity is rejected before any sidecar connection."""
+    client = WorkflowClient()
+    try:
+        with pytest.raises(ValueError, match="instance"):
+            await client.schedule_new_workflow(
+                ScheduleWorkflowRequest(
+                    workflow="workflow",
+                    instance_id=instance_id,
+                    execution_id=execution_id,
+                    preserve_existing=True,
+                )
+            )
+    finally:
+        await client.aclose()
 
 
 async def test_get_workflow_state_maps_dapr_state_to_run_state() -> None:

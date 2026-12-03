@@ -141,6 +141,19 @@ key returns 409, while missing original bindings fail explicitly rather than
 selecting a new default. Legacy entries are not silently migrated. Keyed UUIDv5
 and keyless UUIDv4 run IDs and body-over-header key precedence are preserved.
 
+New durable starts also persist a non-secret `runtime_execution_id` before
+scheduling. Retries send that exact ID through the SDK's generated creation
+request, so Dapr >=1.18.6 atomically retains an existing active or terminal
+execution while its runtime history is retained. The Python SDK's deprecated
+reuse-policy argument does not provide this protection. Do not purge Dapr
+history while an uncertain start can still be retried.
+
+Completed receipt replays and terminal metadata recovery remain available for
+older snapshots. A pending older snapshot without a persisted execution ID
+returns `409 replay_unsafe` instead of generating an ID and risking another
+execution. Keep that accepted snapshot and reconcile it operationally; retrying
+with a new public key is not safe recovery.
+
 Fresh caller-bound input validation retains the same `422
 workflow.validator.inputs_schema_error` response and `validation` extension as
 the legacy validator path, before scheduling or durable acceptance. For example,

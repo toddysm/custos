@@ -1,6 +1,7 @@
 """Version-2 Trigger delivery: durable receipts and restart-safe runtime effects.
 
-Starts use Dapr's atomic ignore-existing policy for every runtime status.
+Starts persist an execution ID for Dapr's atomic same-execution retry across
+active and terminal statuses while runtime history is retained.
 Resumes use a distinct channel per logical step and a consumer acknowledgement,
 so replay of an uncertain send cannot satisfy a later same-name wait.
 Opted-in caller-bound public starts share this durable primitive without
@@ -14,6 +15,7 @@ import json
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
+from uuid import uuid4
 
 from custos_callctx.execution import ExecutionIdentity
 from custos_spl.errors import ImmutableViolation
@@ -205,6 +207,7 @@ class TriggerDeliveryController:
             idempotency_key or "",
             delivery_protocol=3 if execution_identity is not None else 2,
             execution_identity=execution_identity,
+            runtime_execution_id=str(uuid4()),
         )
         saved = await self.provider.put_workflow_start(
             Run(
@@ -224,9 +227,15 @@ class TriggerDeliveryController:
         return await self._schedule(saved, claim)
 
     async def _schedule(self, saved: WorkflowStart, claim: DeliveryReceipt) -> RunRef:
-        """Recover from the atomic immutable input, using runtime-side duplicate protection."""
+        """Retry the persisted runtime execution; never invent an ID for an older snapshot."""
         request = RunInput.from_dict(json.loads(saved.input_json))
         run_id = RunId(saved.run_id)
+        if not request.runtime_execution_id:
+            await self.provider.release_delivery(claim)
+            raise RunStateConflictError(
+                "replay_unsafe: accepted start has no persisted runtime execution ID",
+                run_id=str(run_id),
+            )
         try:
             scheduled = await self.runtime.schedule_new_workflow(
                 ScheduleWorkflowRequest(
@@ -234,6 +243,7 @@ class TriggerDeliveryController:
                     instance_id=str(run_id),
                     input=request.to_dict(),
                     preserve_existing=True,
+                    execution_id=request.runtime_execution_id,
                 )
             )
         except (OSError, TimeoutError, RpcError) as exc:
