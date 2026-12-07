@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -323,7 +323,7 @@ class AmbiguousClient(FakeWorkflowClient):
         self.buffered.clear()
 
 
-class RuntimeRpcError(grpc.RpcError):
+class RuntimeRpcError(grpc.RpcError, grpc.Call):
     """Supply a native status without coupling controller tests to gRPC internals."""
 
     def __init__(self, status: grpc.StatusCode) -> None:
@@ -333,6 +333,34 @@ class RuntimeRpcError(grpc.RpcError):
     def code(self) -> grpc.StatusCode:
         """Return the transport code that gates duplicate reconciliation."""
         return self.status
+
+    def initial_metadata(self) -> tuple[()]:
+        """Return no headers for this completed synthetic call."""
+        return ()
+
+    def trailing_metadata(self) -> tuple[()]:
+        """Return no trailers for this completed synthetic call."""
+        return ()
+
+    def details(self) -> str:
+        """Expose a fixed diagnostic rather than payload-bearing error text."""
+        return "synthetic runtime status"
+
+    def is_active(self) -> bool:
+        """Model a completed failed call."""
+        return False
+
+    def time_remaining(self) -> float:
+        """Model an ended call with no remaining deadline."""
+        return 0
+
+    def cancel(self) -> bool:
+        """A completed failed call cannot be cancelled."""
+        return False
+
+    def add_callback(self, callback: Callable[[], None]) -> bool:
+        """Reject callback registration after synthetic call completion."""
+        return False
 
 
 async def setup_runtime(
@@ -459,37 +487,37 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
 
 
 @pytest.mark.parametrize(
-    "difference",
+    ("difference", "expected_code"),
     [
-        "logical-identity",
-        "workspace",
-        "version",
-        "graph",
-        "business-input",
-        "boolean-for-number",
-        "idempotency-key",
-        "protocol",
-        "execution-identity",
-        "missing-inputs",
-        "missing-key",
-        "missing-protocol",
-        "missing-identity",
-        "malformed-identity",
-        "null-inputs",
-        "extra-field",
-        "duplicate-field",
-        "nonfinite-input",
-        "non-object",
-        "invalid-json",
-        "instance",
-        "name",
-        "missing-state",
-        "missing-payload",
-        "unknown-status",
+        ("logical-identity", "conflict"),
+        ("workspace", "unverifiable"),
+        ("version", "conflict"),
+        ("graph", "conflict"),
+        ("business-input", "conflict"),
+        ("boolean-for-number", "conflict"),
+        ("idempotency-key", "conflict"),
+        ("protocol", "unverifiable"),
+        ("execution-identity", "conflict"),
+        ("missing-inputs", "unverifiable"),
+        ("missing-key", "unverifiable"),
+        ("missing-protocol", "unverifiable"),
+        ("missing-identity", "unverifiable"),
+        ("malformed-identity", "unverifiable"),
+        ("null-inputs", "unverifiable"),
+        ("extra-field", "unverifiable"),
+        ("duplicate-field", "unverifiable"),
+        ("nonfinite-input", "unverifiable"),
+        ("non-object", "unverifiable"),
+        ("invalid-json", "unverifiable"),
+        ("instance", "conflict"),
+        ("name", "conflict"),
+        ("missing-state", "unverifiable"),
+        ("missing-payload", "unverifiable"),
+        ("unknown-status", "unverifiable"),
     ],
 )
 async def test_duplicate_requires_complete_retained_accepted_envelope(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch, difference: str
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, difference: str, expected_code: str
 ) -> None:
     """Missing or conflicting evidence keeps acceptance pending and releases its claim."""
     runtime, lossy, _ = await setup_runtime(harness)
@@ -571,7 +599,9 @@ async def test_duplicate_requires_complete_retained_accepted_envelope(
             InMemoryActivityTypeRegistry({}),
             InMemoryLifecycleEventPublisher(),
         )
-        with pytest.raises(RunStateConflictError, match="accepted_start_") as rejected:
+        with pytest.raises(
+            RunStateConflictError, match=f"^accepted_start_{expected_code}:"
+        ) as rejected:
             await restarted.lookup_start(
                 str(WS), "version", inputs, key, until, execution_identity=identity
             )
@@ -597,8 +627,10 @@ async def test_duplicate_requires_complete_retained_accepted_envelope(
     [
         ("schedule", RuntimeRpcError(grpc.StatusCode.UNAVAILABLE)),
         ("schedule", RuntimeRpcError(grpc.StatusCode.DEADLINE_EXCEEDED)),
+        ("schedule", grpc.RpcError()),
         ("schedule", TimeoutError()),
         ("readback", RuntimeRpcError(grpc.StatusCode.UNAVAILABLE)),
+        ("readback", grpc.RpcError()),
         ("readback", TimeoutError()),
         ("readback", OSError()),
     ],

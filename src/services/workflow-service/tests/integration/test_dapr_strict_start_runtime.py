@@ -305,6 +305,8 @@ async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
     class LostAckClient(WorkflowClient):
         """Discard the initial scheduling response only after actual runtime acceptance."""
 
+        acknowledgement_lost = False
+
         async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
             """Keep durable acceptance pending even when native history has completed."""
             result = await super().schedule_new_workflow(request)
@@ -317,6 +319,7 @@ async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
                     RaiseRunEventRequest(instance_id=result, event_name="finish")
                 )
                 await _wait_state(result, RunStatus.COMPLETED)
+            self.acknowledgement_lost = True
             raise OSError("controlled loss after real accepted scheduling")
 
     worker = WorkflowRuntime()
@@ -339,7 +342,7 @@ async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
                 publisher,
             )
             until = await initial_metadata.delivery_now() + timedelta(days=30)
-            with pytest.raises(WorkflowRuntimeUnavailableError):
+            with pytest.raises(WorkflowRuntimeUnavailableError) as lost:
                 await initial.start(
                     str(WS),
                     delivery_version(),
@@ -348,6 +351,11 @@ async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
                     until,
                     execution_identity=identity,
                 )
+            assert lossy.acknowledgement_lost, "did not reach injected acknowledgement loss"
+            assert type(lost.value.__cause__) is OSError, "unexpected scheduling failure"
+            expected_status = RunStatus.COMPLETED if terminal else RunStatus.RUNNING
+            accepted_state = await lossy.get_workflow_state(GetRunStateRequest(instance))
+            assert accepted_state is not None and accepted_state.status is expected_status
             saved = await initial_metadata.get_workflow_start(WS, instance)
             pending = await initial_metadata.get_delivery(WS, "workflow-start", instance)
             assert saved is not None and pending is not None and not pending.completed
@@ -398,6 +406,10 @@ async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
                 assert done is not None and done.completed and done.epoch > pending.epoch
                 assert done.retain_until >= pending.retain_until
             after = await asyncio.to_thread(_history, endpoint, token, instance)
+            recovered_state = await controllers[0].runtime.get_workflow_state(
+                GetRunStateRequest(instance)
+            )
+            assert recovered_state is not None and recovered_state.status is expected_status
             assert before == after, "recovery replaced native execution or changed history"
             assert effects == 1, "recovery duplicated the actual activity effect"
             assert duplicate_statuses and all(s == "ALREADY_EXISTS" for s in duplicate_statuses)
@@ -411,6 +423,9 @@ async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
                         "deliveryProtocol": 3 if execution else 2,
                         "freshPostgresProviders": len(controllers),
                         "nativeStatuses": duplicate_statuses,
+                        "nativeStatusBeforeRecovery": accepted_state.status.value,
+                        "nativeStatusAfterRecovery": recovered_state.status.value,
+                        "acknowledgementLossInjected": lossy.acknowledgement_lost,
                         "snapshotDigest": _digest(json.loads(saved.input_json)),
                         "nativeExecutionRetained": before[0] == after[0],
                         "nativeHistoryRetained": before[2] == after[2],

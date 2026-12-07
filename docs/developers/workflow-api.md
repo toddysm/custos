@@ -169,14 +169,21 @@ identity where present. It never recompiles from current configuration or retrie
 an unprotected creation. Only a verified match completes the existing
 receipt/lifecycle flow; the compiled graph retains its original byte-stable string.
 
-Conflicting evidence returns the existing 409 conflict with
+Well-formed but conflicting retained evidence returns the existing 409 conflict with
 `accepted_start_conflict`; missing, unknown or malformed retained evidence uses
 `accepted_start_unverifiable`. Duplicate JSON keys, nonfinite numbers, omitted
 fields, type coercion and unknown envelope fields are rejected, not defaulted away.
+An internally inconsistent envelope, such as a workspace that differs from its
+pinned identity or protocol 2 with a protocol-3 identity, is malformed
+(`accepted_start_unverifiable`), not a verified conflicting request.
 These failures leave the original snapshot intact and the receipt pending,
 and release the producer claim. Scheduling failures other than `ALREADY_EXISTS`,
 or transport failures during readback, remain retryable unavailability; they
-never acknowledge acceptance. Integrated/deployed acceptance remains separate
+never acknowledge acceptance. A malformed **saved** snapshot is rejected before
+scheduling with permanent `409 replay_unsafe: accepted start payload is malformed`,
+distinct from retained-evidence failures and legacy missing identity. It requires
+operator reconciliation rather than automatic retries or new identity generation.
+Integrated/deployed acceptance remains separate
 under [#1074](https://github.com/toddysm/custos/issues/1074).
 
 All shipped profiles disable preserved starts, including the first version-2

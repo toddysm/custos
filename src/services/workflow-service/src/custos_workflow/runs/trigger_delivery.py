@@ -31,7 +31,7 @@ from custos_spl.interfaces.delivery import (
     resume_identity,
 )
 from custos_spl.interfaces.metadata_store import Run
-from grpc import RpcError, StatusCode
+from grpc import Call, RpcError, StatusCode
 
 from custos_workflow.bindings.registry import ActivityTypeRegistry
 from custos_workflow.compiler import RunMeta
@@ -290,7 +290,7 @@ class TriggerDeliveryController:
                     )
                 )
             except RpcError as exc:
-                if exc.code() != StatusCode.ALREADY_EXISTS:
+                if not isinstance(exc, Call) or exc.code() != StatusCode.ALREADY_EXISTS:
                     raise
                 await self._verify_accepted_start(saved, request)
                 scheduled = str(run_id)
@@ -346,6 +346,11 @@ class TriggerDeliveryController:
                 "accepted_start_unverifiable: retained runtime input is malformed",
                 run_id=saved.run_id,
             ) from None
+        if not retained.runtime_execution_id:
+            raise RunStateConflictError(
+                "accepted_start_unverifiable: retained accepted identity is missing",
+                run_id=saved.run_id,
+            )
         if delivery_fingerprint(retained.to_dict()) != delivery_fingerprint(request.to_dict()):
             raise RunStateConflictError(
                 "accepted_start_conflict: retained accepted envelope differs", run_id=saved.run_id
