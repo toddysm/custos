@@ -487,11 +487,16 @@ def _verify_accepted_start_capability(
         or field.type != FieldDescriptor.TYPE_BOOL
     ):
         raise AcceptedStartDisabledError("accepted starts require the bundled Dapr 1.19.0 protocol")
-    timeout = (
-        5.0
-        if settings.DAPR_API_TIMEOUT_SECONDS is None
-        else float(settings.DAPR_API_TIMEOUT_SECONDS)
-    )
+    try:
+        timeout = (
+            5.0
+            if settings.DAPR_API_TIMEOUT_SECONDS is None
+            else float(settings.DAPR_API_TIMEOUT_SECONDS)
+        )
+    except ValueError:
+        raise AcceptedStartDisabledError(
+            "accepted-start metadata timeout must be finite and positive"
+        ) from None
     if not isfinite(timeout) or timeout <= 0:
         raise AcceptedStartDisabledError(
             "accepted-start metadata timeout must be finite and positive"

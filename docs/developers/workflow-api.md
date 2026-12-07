@@ -180,8 +180,9 @@ releases its claim and exposes a permanent `workflow.run_state_conflict` (409)
 with an `accepted_start_disabled` detail rather than inviting endless redelivery.
 Actual metadata transport failures remain retryable runtime unavailability.
 Discovery and creation preserve endpoint/TLS selection, authentication and
-owned-channel cleanup. Metadata uses `DAPR_API_TIMEOUT_SECONDS` when set (finite
-and positive), otherwise a five-second deadline; ordinary scheduling retains
+owned-channel cleanup. Metadata uses `DAPR_API_TIMEOUT_SECONDS` when set (numeric,
+finite and positive, without a unit suffix), otherwise a five-second deadline;
+invalid text is also a permanent disabled-start error. Ordinary scheduling retains
 its existing SDK timeout behavior. Ordinary non-preserved scheduling remains unchanged.
 
 These settings are **operator assertions, not automatic certification**. Their

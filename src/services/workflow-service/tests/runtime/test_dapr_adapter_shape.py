@@ -347,7 +347,7 @@ async def test_preserved_start_metadata_always_has_a_finite_deadline(
     assert len(start_requests) == 1
 
 
-@pytest.mark.parametrize("timeout", ["0", "-1", "inf", "nan"])
+@pytest.mark.parametrize("timeout", ["0", "-1", "inf", "nan", "5s", ""])
 async def test_preserved_start_rejects_unbounded_or_invalid_metadata_timeout(
     start_requests: list[Any], monkeypatch: pytest.MonkeyPatch, timeout: str
 ) -> None:
