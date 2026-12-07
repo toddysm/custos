@@ -192,6 +192,23 @@ async def recovery_call(
         return await pending
 
 
+async def strict_start_retry(
+    name: str, role: str, instance_id: str, pending: Awaitable[str]
+) -> None:
+    """Require native duplicate rejection; neither OK nor transport failure proves uniqueness."""
+    from grpc import RpcError, StatusCode
+
+    try:
+        await recovery_call(name, role, instance_id, pending)
+    except RpcError as error:
+        if error.code() != StatusCode.ALREADY_EXISTS:
+            raise
+    else:
+        raise RuntimeError(
+            "strict duplicate retry unexpectedly scheduled an existing instance"
+        )
+
+
 def validate_recovery_operation(value: object, run_id: str) -> dict[str, Any] | None:
     """Project fixed labels, canonical instance identity and a bounded UTC operation window."""
     if value is None:
@@ -995,13 +1012,13 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
             execution_id=active_input.runtime_execution_id,
         )
         await asyncio.gather(
-            recovery_call(
+            strict_start_retry(
                 "active-retry",
                 "waiting",
                 run_id,
                 components.workflow_client.schedule_new_workflow(active_request),
             ),
-            recovery_call(
+            strict_start_retry(
                 "active-retry",
                 "waiting",
                 run_id,
@@ -1089,13 +1106,13 @@ async def runtime_start_recovery(run_id: str, sha: str) -> dict[str, Any]:
             execution_id=accepted.runtime_execution_id,
         )
         await asyncio.gather(
-            recovery_call(
+            strict_start_retry(
                 "terminal-retry",
                 "recovery",
                 recovered_id,
                 components.workflow_client.schedule_new_workflow(request),
             ),
-            recovery_call(
+            strict_start_retry(
                 "terminal-retry",
                 "recovery",
                 recovered_id,
@@ -1508,12 +1525,28 @@ def service_probe(service: str, phase: str, run_id: str, sha: str) -> dict[str, 
 
 
 def configure_public_execution(config: dict[str, Any]) -> None:
-    """Add the explicit caller pin without changing the background default or storing secrets."""
+    """Enable only the owned disposable app's caller pin and retained-history/writer assertions.
+
+    The smoke owns its pinned cluster, sole workflow worker and sidecar credentials,
+    and never purges its instances. Shipped profiles remain disabled. The adapter
+    still verifies authenticated runtime metadata before every preserved creation.
+    """
     runtime = config["global"]["receiverRuntime"]
-    if runtime.get("executionBindingsBundle"):
+    if (
+        runtime.get("deploymentId") != "deployment-smoke"
+        or runtime.get("enabled") is not True
+        or runtime.get("executionBindingsBundle")
+    ):
         raise ValueError(
             "the disposable public fixture requires its owned inline overlay"
         )
+    config.setdefault("workflow-service", {}).setdefault("config", {}).update(
+        {
+            "acceptedStartScope": "workflow-service",
+            "acceptedStartHistoryRetained": True,
+            "acceptedStartWritersControlled": True,
+        }
+    )
     runtime["publicExecutionEnabled"] = True
     runtime["executionBindings"]["bindings"].append(
         {

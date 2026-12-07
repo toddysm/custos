@@ -80,6 +80,7 @@ dev = [
     "mypy>=1.10",
     "types-PyYAML>=6.0",
     "types-grpcio>=1.0",
+    "types-protobuf>=5.28",
     # Stubs for the runtime jsonschema dependency added in WF-IMPL-063
     # for inputs JSON-Schema validation. The matching upstream version
     # (4.21+) is pinned in `dependencies` above.

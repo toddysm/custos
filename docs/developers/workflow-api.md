@@ -165,7 +165,8 @@ accepted envelope and receipt recovery remains
 [#1073](https://github.com/toddysm/custos/issues/1073); integrated/deployed
 acceptance remains separate. Never acknowledge every `ALREADY_EXISTS`.
 
-All shipped profiles keep recovery disabled. Before every preserved creation,
+All shipped profiles disable preserved starts, including the first version-2
+receiver or opted-in public start, not only recovery. Before every preserved creation,
 the adapter requires a nonempty `WF_ACCEPTED_START_SCOPE` matching the actual
 authenticated sidecar application ID, both
 `WF_ACCEPTED_START_HISTORY_RETAINED=true` and
@@ -173,9 +174,15 @@ authenticated sidecar application ID, both
 1.19.0 with the correct flag descriptor, and actual public metadata reporting
 exact runtime **1.19.3**. Missing assertions, wrong application, older/mixed
 client protocols, missing versions, untested runtime patches and unavailable
-metadata fail closed before `StartInstance`. Discovery and creation preserve
-endpoint/TLS selection, authentication, SDK deadlines and owned-channel cleanup.
-Ordinary non-preserved scheduling remains unchanged.
+metadata fail closed before `StartInstance`. Disabled or incompatible safety
+configuration raises `AcceptedStartDisabledError`; the delivery controller
+releases its claim and exposes a permanent `workflow.run_state_conflict` (409)
+with an `accepted_start_disabled` detail rather than inviting endless redelivery.
+Actual metadata transport failures remain retryable runtime unavailability.
+Discovery and creation preserve endpoint/TLS selection, authentication and
+owned-channel cleanup. Metadata uses `DAPR_API_TIMEOUT_SECONDS` when set (finite
+and positive), otherwise a five-second deadline; ordinary scheduling retains
+its existing SDK timeout behavior. Ordinary non-preserved scheduling remains unchanged.
 
 These settings are **operator assertions, not automatic certification**. Their
 scope must have retained native history for the entire accepted-recovery horizon,

@@ -1,4 +1,4 @@
-"""Async adapter around the synchronous ``dapr-ext-workflow`` SDK.
+"""Async adapter around the synchronous bundled Dapr Workflow SDK.
 
 The Dapr Workflow Python SDK exposes a synchronous client and runtime.
 Both make blocking gRPC calls to the Dapr sidecar, which is unacceptable
@@ -34,6 +34,7 @@ import asyncio
 import os
 from collections.abc import Callable
 from importlib.metadata import version
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import grpc
@@ -63,8 +64,10 @@ from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
 from dapr.ext.workflow._durabletask.internal.protos import CreateInstanceRequest
 from dapr.ext.workflow.util import getAddress
 from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
+from google.protobuf.descriptor import FieldDescriptor
 
 from custos_workflow.runtime._common import (
+    AcceptedStartDisabledError,
     GetRunStateRequest,
     PauseRunRequest,
     RaiseRunEventRequest,
@@ -462,7 +465,9 @@ def _verify_accepted_start_capability(
     the named app must have retained history, no alternate replacing writer or
     purge path, and homogeneous official 1.19.3 sidecars. No profile enables
     them by default. Check the actual authenticated target on every attempt;
-    old servers can silently ignore the new protobuf field.
+    old servers can silently ignore the new protobuf field. Invalid or disabled
+    configuration raises AcceptedStartDisabledError, not a transport failure.
+    Metadata reads use the configured SDK timeout or a five-second fallback.
     """
     scope = os.environ.get("WF_ACCEPTED_START_SCOPE", "")
     if (
@@ -471,12 +476,26 @@ def _verify_accepted_start_capability(
         or os.environ.get("WF_ACCEPTED_START_HISTORY_RETAINED") != "true"
         or os.environ.get("WF_ACCEPTED_START_WRITERS_CONTROLLED") != "true"
     ):
-        raise ConnectionError(
-            "accepted-start recovery requires an explicitly verified safety scope"
+        raise AcceptedStartDisabledError(
+            "accepted starts require an explicitly verified safety scope"
         )
     field = CreateInstanceRequest.DESCRIPTOR.fields_by_name.get("enforceUniqueInstanceId")
-    if version("dapr") != "1.19.0" or field is None or field.number != 10 or field.type != 8:
-        raise ConnectionError("accepted-start recovery requires the bundled Dapr 1.19.0 protocol")
+    if (
+        version("dapr") != "1.19.0"
+        or field is None
+        or field.number != 10
+        or field.type != FieldDescriptor.TYPE_BOOL
+    ):
+        raise AcceptedStartDisabledError("accepted starts require the bundled Dapr 1.19.0 protocol")
+    timeout = (
+        5.0
+        if settings.DAPR_API_TIMEOUT_SECONDS is None
+        else float(settings.DAPR_API_TIMEOUT_SECONDS)
+    )
+    if not isfinite(timeout) or timeout <= 0:
+        raise AcceptedStartDisabledError(
+            "accepted-start metadata timeout must be finite and positive"
+        )
     channel = (
         grpc.secure_channel(endpoint.endpoint, grpc.ssl_channel_credentials())
         if endpoint.tls
@@ -491,9 +510,9 @@ def _verify_accepted_start_capability(
                 response_deserializer=GetMetadataResponse.FromString,
             )
         )
-        actual = read(GetMetadataRequest(), metadata=tuple(metadata))
+        actual = read(GetMetadataRequest(), metadata=tuple(metadata), timeout=timeout)
     if actual.runtime_version != "1.19.3" or actual.id != scope:
-        raise ConnectionError("accepted-start recovery target does not match the verified scope")
+        raise AcceptedStartDisabledError("accepted-start target does not match the verified scope")
 
 
 class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
@@ -547,7 +566,9 @@ class WorkflowClient:
         assertions and the verified runtime/client pair. ALREADY_EXISTS is
         propagated, not acknowledged: accepted-envelope reconciliation is a
         separate controller obligation. Authentication, TLS, SDK timeouts and
-        owned-channel cleanup apply to both metadata and creation.
+        owned-channel cleanup apply to both metadata and creation. Disabled or
+        incompatible configuration raises AcceptedStartDisabledError before
+        creation; metadata transport failures retain their native RPC status.
         """
         if request.preserve_existing and (not request.instance_id or not request.execution_id):
             raise ValueError("preserved start requires instance and persisted execution IDs")

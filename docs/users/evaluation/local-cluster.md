@@ -116,9 +116,16 @@ resubmit, or convert every `ALREADY_EXISTS` response into success. A separate
 native proof now establishes strict no-replacement on official Dapr 1.19.3
 with bundled Python client 1.19.0; this is not successful receipt recovery.
 The three `WF_ACCEPTED_START_*` safety settings stay empty/false in every
-shipped profile. They require a homogeneous compatible app scope, retained
+shipped profile; this refuses initial preserved starts too, not only retries.
+Disabled or incompatible configuration returns a permanent conflict rather than
+a retryable outage. The settings require a homogeneous compatible app scope, retained
 native history and exclusive non-replacing writers; no production scope is
-certified. The
+certified. The owned disposable deployment-smoke overlay alone attests those
+conditions for its pinned `workflow-service` app; actual authenticated metadata
+is still checked on every start. Its active/completed duplicate probes require
+native `ALREADY_EXISTS`. Its separate lost-acknowledgement recovery assertion
+remains a blocking gate until verified accepted-envelope reconciliation lands;
+passing native duplicate refusal does not make that gate successful. The
 [native compatibility probe and upstream dependency](../../developers/workflow-api.md#real-runtime-public-start-compatibility-gate)
 document the bounded local reproducer; passing readiness or Helm tests alone
 does not clear this blocker or authorize another deployment.

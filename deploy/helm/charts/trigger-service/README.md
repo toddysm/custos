@@ -97,8 +97,13 @@ the chart's legacy minimum remains unchanged when receiver mode is off.
 2. One Dapr API-token Secret and **distinct** app-token Secrets for every service,
    each with a `token` key. Values contain Secret names only. Dapr must run with
    mutual Transport Layer Security (TLS); the pinned baseline is 1.19.3.
-   Accepted-start recovery remains disabled without the separately verified
-   [runtime safety scope](../../../../docs/developers/workflow-api.md#real-runtime-public-start-compatibility-gate).
+   Receiver-mode version-2 starts, including the first preserved start, are
+   refused until the separately verified
+   [runtime safety scope](../../../../docs/developers/workflow-api.md#real-runtime-public-start-compatibility-gate)
+   is configured through all three `WF_ACCEPTED_START_*` settings. Disabled or
+   incompatible scope configuration returns a non-retryable conflict, not a
+   transient scheduling outage. Recovery acknowledgement still requires
+   accepted-envelope reconciliation.
 3. A stable Auth signing-key Secret and explicit workspace execution accounts.
    Each execution binding contains only `workspaceId`, `principalId`, `bindingId`,
    `secretRef` and `secretKey`; `defaults` maps workspace IDs to binding IDs.

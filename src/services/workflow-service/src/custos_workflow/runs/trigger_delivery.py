@@ -59,6 +59,7 @@ from custos_workflow.runtime._common import (
     TERMINAL_STATUSES as RUNTIME_TERMINAL_STATUSES,
 )
 from custos_workflow.runtime._common import (
+    AcceptedStartDisabledError,
     GetRunStateRequest,
     RaiseRunEventRequest,
     ScheduleWorkflowRequest,
@@ -228,7 +229,12 @@ class TriggerDeliveryController:
         return await self._schedule(saved, claim)
 
     async def _schedule(self, saved: WorkflowStart, claim: DeliveryReceipt) -> RunRef:
-        """Retry the persisted runtime execution; never invent an ID for an older snapshot."""
+        """Retry persisted identity; reject disabled safety configuration permanently.
+
+        Release the claim on a known pre-creation refusal and expose the existing
+        non-retryable conflict contract. Only actual transport uncertainty is
+        reported as runtime unavailable.
+        """
         request = RunInput.from_dict(json.loads(saved.input_json))
         run_id = RunId(saved.run_id)
         if not request.runtime_execution_id:
@@ -247,6 +253,11 @@ class TriggerDeliveryController:
                     execution_id=request.runtime_execution_id,
                 )
             )
+        except AcceptedStartDisabledError as exc:
+            await self.provider.release_delivery(claim)
+            raise RunStateConflictError(
+                f"accepted_start_disabled: {exc}", run_id=str(run_id)
+            ) from exc
         except (OSError, TimeoutError, RpcError) as exc:
             await self.provider.release_delivery(claim)
             raise WorkflowRuntimeUnavailableError(

@@ -47,6 +47,7 @@ from custos_workflow.runtime import (
     WorkflowRuntime,
 )
 from custos_workflow.runtime import dapr as transport
+from custos_workflow.runtime._common import AcceptedStartDisabledError
 from custos_workflow.runtime.dapr import dapr_status_to_run_status
 
 # ---------------------------------------------------------------------------
@@ -159,7 +160,13 @@ def start_requests(
         """Require authentication and a bounded deadline on capability discovery too."""
         assert ("dapr-api-token", "synthetic-sidecar-token") in context.invocation_metadata()
         remaining = context.time_remaining()
-        assert remaining is not None and 0 < remaining <= 5
+        timeout = (
+            5.0
+            if settings.DAPR_API_TIMEOUT_SECONDS is None
+            else float(settings.DAPR_API_TIMEOUT_SECONDS)
+        )
+        # gRPC rounds wire deadlines up when encoding their timeout units.
+        assert remaining is not None and 0 < remaining <= timeout + 0.05
         return runtime_metadata
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -247,7 +254,7 @@ async def test_preserved_start_rejects_unverified_runtime_before_creation(
 ) -> None:
     """A local flag cannot establish support on an older, mixed or untested server."""
     runtime_metadata.runtime_version = runtime
-    with pytest.raises(ConnectionError, match="verified scope"):
+    with pytest.raises(AcceptedStartDisabledError, match="verified scope"):
         await WorkflowClient().schedule_new_workflow(
             ScheduleWorkflowRequest(
                 workflow="workflow",
@@ -272,7 +279,7 @@ async def test_preserved_start_is_default_off_without_each_safety_assertion(
 ) -> None:
     """Missing retention or writer control must never fall back to ordinary scheduling."""
     monkeypatch.delenv(setting)
-    with pytest.raises(ConnectionError, match="safety scope"):
+    with pytest.raises(AcceptedStartDisabledError, match="safety scope"):
         await WorkflowClient().schedule_new_workflow(
             ScheduleWorkflowRequest(
                 workflow="workflow",
@@ -294,17 +301,17 @@ async def test_preserved_start_rejects_wrong_app_and_mixed_protocol(
         workflow="workflow", instance_id="saved", execution_id="logical", preserve_existing=True
     )
     runtime_metadata.id = "different-app"
-    with pytest.raises(ConnectionError, match="verified scope"):
+    with pytest.raises(AcceptedStartDisabledError, match="verified scope"):
         await WorkflowClient().schedule_new_workflow(request)
     runtime_metadata.id = "strict-test-scope"
     monkeypatch.setattr(transport, "version", lambda _distribution: "1.18.3")
-    with pytest.raises(ConnectionError, match="bundled Dapr"):
+    with pytest.raises(AcceptedStartDisabledError, match="bundled Dapr"):
         await WorkflowClient().schedule_new_workflow(request)
     monkeypatch.setattr(transport, "version", lambda _distribution: "1.19.0")
     missing_flag = MagicMock()
     missing_flag.DESCRIPTOR.fields_by_name = {}
     monkeypatch.setattr(transport, "CreateInstanceRequest", missing_flag)
-    with pytest.raises(ConnectionError, match="bundled Dapr"):
+    with pytest.raises(AcceptedStartDisabledError, match="bundled Dapr"):
         await WorkflowClient().schedule_new_workflow(request)
     assert not start_requests
 
@@ -314,7 +321,39 @@ async def test_preserved_start_requires_authenticated_safety_scope(
 ) -> None:
     """Writer-control assertions cannot enable unauthenticated accepted creation."""
     monkeypatch.setattr(settings, "DAPR_API_TOKEN", "")
-    with pytest.raises(ConnectionError, match="safety scope"):
+    with pytest.raises(AcceptedStartDisabledError, match="safety scope"):
+        await WorkflowClient().schedule_new_workflow(
+            ScheduleWorkflowRequest(
+                workflow="workflow",
+                instance_id="saved",
+                execution_id="logical",
+                preserve_existing=True,
+            )
+        )
+    assert not start_requests
+
+
+@pytest.mark.parametrize("timeout", [None, "0.5"])
+async def test_preserved_start_metadata_always_has_a_finite_deadline(
+    start_requests: list[Any], monkeypatch: pytest.MonkeyPatch, timeout: str | None
+) -> None:
+    """Check the real metadata RPC deadline with an unset or explicit SDK setting."""
+    monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", timeout)
+    await WorkflowClient().schedule_new_workflow(
+        ScheduleWorkflowRequest(
+            workflow="workflow", instance_id="saved", execution_id="logical", preserve_existing=True
+        )
+    )
+    assert len(start_requests) == 1
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "inf", "nan"])
+async def test_preserved_start_rejects_unbounded_or_invalid_metadata_timeout(
+    start_requests: list[Any], monkeypatch: pytest.MonkeyPatch, timeout: str
+) -> None:
+    """A bad configured timeout must never permit unbounded capability discovery."""
+    monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", timeout)
+    with pytest.raises(AcceptedStartDisabledError, match="finite and positive"):
         await WorkflowClient().schedule_new_workflow(
             ScheduleWorkflowRequest(
                 workflow="workflow",

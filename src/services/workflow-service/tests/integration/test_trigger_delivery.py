@@ -44,12 +44,14 @@ from custos_workflow.clients.trigger import (
 from custos_workflow.document import WorkflowDocument
 from custos_workflow.providers import _InProcessMetadataStoreProvider
 from custos_workflow.runs.controller import InMemoryLifecycleEventPublisher, WorkflowVersion
+from custos_workflow.runs.errors import RunStateConflictError
 from custos_workflow.runs.ids import derive_run_id
 from custos_workflow.runs.orchestrator import WORKFLOW_NAME, make_run_orchestrator
 from custos_workflow.runs.step_handler import NoopStepHandler
 from custos_workflow.runs.store import InProcessRunStore
 from custos_workflow.runs.trigger_delivery import TriggerDeliveryController
 from custos_workflow.runtime._common import (
+    AcceptedStartDisabledError,
     GetRunStateRequest,
     RaiseRunEventRequest,
     ScheduleWorkflowRequest,
@@ -337,6 +339,38 @@ async def setup_runtime(
     )
     await runtime.start()
     return runtime, AmbiguousClient(runtime), trigger
+
+
+async def test_disabled_start_is_permanent_and_releases_delivery_claim(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A known pre-creation refusal is a conflict, not an uncertain retryable start."""
+    runtime, client, _trigger = await setup_runtime(harness)
+    rejected = AsyncMock(side_effect=AcceptedStartDisabledError("safety scope is disabled"))
+    monkeypatch.setattr(client, "schedule_new_workflow", rejected)
+    try:
+        controller = TriggerDeliveryController(
+            harness.delivery,
+            InProcessRunStore(harness.metadata),
+            client,
+            InMemoryActivityTypeRegistry({}),
+            InMemoryLifecycleEventPublisher(),
+        )
+        until = await harness.delivery.delivery_now() + timedelta(days=30)
+        with pytest.raises(RunStateConflictError, match="accepted_start_disabled"):
+            await controller.start(str(WS), version(), {}, "disabled-start", until)
+        run_id = derive_run_id(str(WS), "disabled-start")
+        saved = await harness.delivery.get_workflow_start(WS, str(run_id))
+        assert saved is not None
+        receipt = await harness.delivery.get_delivery(WS, "workflow-start", str(run_id))
+        assert receipt is not None and not receipt.completed
+        reclaimed = await harness.delivery.reserve_delivery(
+            WS, "workflow-start", str(run_id), saved.request_hash, until
+        )
+        assert reclaimed.epoch == receipt.epoch + 1
+        assert await client.get_workflow_state(GetRunStateRequest(str(run_id))) is None
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.parametrize("execution", [False, True])

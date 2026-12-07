@@ -23,6 +23,14 @@ from enum import Enum
 from typing import Any, Final, TypeAlias
 
 
+class AcceptedStartDisabledError(ValueError):
+    """Reject a preserved start before creation when its safety configuration is invalid.
+
+    This is a permanent configuration failure, not uncertain delivery or a
+    transport outage. Controllers must not turn it into a retryable failure.
+    """
+
+
 class RunStatus(Enum):
     """Run lifecycle status, mirroring :class:`dapr.ext.workflow.WorkflowStatus`.
 
@@ -142,6 +150,7 @@ class RaiseRunEventRequest:
 
 __all__ = [
     "TERMINAL_STATUSES",
+    "AcceptedStartDisabledError",
     "GetRunStateRequest",
     "PauseRunRequest",
     "RaiseRunEventRequest",

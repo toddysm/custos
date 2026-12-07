@@ -982,6 +982,87 @@ def test_public_preparation_preserves_dsn_and_separates_credentials(
     ]
 
 
+def test_public_fixture_enables_only_its_matching_disposable_safety_scope() -> None:
+    """The owned overlay renders the actual app ID and both attestations, not profile defaults."""
+    documents = managed_render(public_execution=True)
+    deployment = next(
+        row
+        for row in documents
+        if row["kind"] == "Deployment"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    data = next(
+        row["data"]
+        for row in documents
+        if row["kind"] == "ConfigMap"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    assert (
+        data["WF_ACCEPTED_START_SCOPE"]
+        == deployment["spec"]["template"]["metadata"]["annotations"]["dapr.io/app-id"]
+    )
+    assert data["WF_ACCEPTED_START_HISTORY_RETAINED"] == "true"
+    assert data["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "true"
+    unconfigured = next(
+        row["data"]
+        for row in managed_render()
+        if row["kind"] == "ConfigMap"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    assert unconfigured["WF_ACCEPTED_START_SCOPE"] == ""
+    assert unconfigured["WF_ACCEPTED_START_HISTORY_RETAINED"] == "false"
+    assert unconfigured["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("deploymentId", "production"),
+        ("enabled", False),
+        ("executionBindingsBundle", "external-bundle"),
+    ],
+)
+def test_public_fixture_refuses_non_owned_safety_assertions(
+    key: str, value: Any
+) -> None:
+    """A general receiver configuration is not permission to attest history or writers."""
+    config = smoke.settings(TAG, "custos-system", ["10.96.0.1"], SIDECAR, HELPER)
+    config["global"]["receiverRuntime"][key] = value
+    with pytest.raises(ValueError, match="owned inline overlay"):
+        public.configure_public_execution(config)
+    assert "workflow-service" not in config
+
+
+@pytest.mark.parametrize("status", ["ALREADY_EXISTS", "UNAVAILABLE", "OK"])
+def test_strict_retry_requires_native_already_exists(status: str) -> None:
+    """Only native duplicate refusal is expected; transport failures and successful replacement fail."""
+
+    class NativeError(grpc.RpcError):
+        """Supply a native status without retaining error text."""
+
+        def code(self) -> grpc.StatusCode:
+            """Expose the actual rejection category used by the probe."""
+            return getattr(grpc.StatusCode, status)
+
+    async def retry() -> str:
+        """Model one wire result, not a workflow deduplication implementation."""
+        if status != "OK":
+            raise NativeError()
+        return "existing-instance"
+
+    pending = public.strict_start_retry(
+        "active-retry", "waiting", "existing-instance", retry()
+    )
+    if status == "ALREADY_EXISTS":
+        asyncio.run(pending)
+    elif status == "UNAVAILABLE":
+        with pytest.raises(NativeError):
+            asyncio.run(pending)
+    else:
+        with pytest.raises(RuntimeError, match="unexpectedly scheduled"):
+            asyncio.run(pending)
+
+
 @pytest.mark.parametrize("run_id", [None, "cancelled-root"])
 def test_public_workflow_client_inherits_only_public_policy_identity(
     monkeypatch: pytest.MonkeyPatch,
