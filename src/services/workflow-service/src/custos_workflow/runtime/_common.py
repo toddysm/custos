@@ -110,10 +110,16 @@ class ScheduleWorkflowRequest:
 
 @dataclass(frozen=True)
 class GetRunStateRequest:
-    """Request payload for :meth:`WorkflowClient.get_workflow_state`."""
+    """Fetch state, optionally as evidence for accepted-start reconciliation.
+
+    Accepted-start reads use the public SDK transport without its unrestricted
+    error logging. RPC failures remain errors, not evidence that history is
+    absent. Ordinary reads retain the high-level SDK's existing semantics.
+    """
 
     instance_id: str
     fetch_payloads: bool = True
+    accepted_start: bool = False
 
 
 @dataclass(frozen=True)

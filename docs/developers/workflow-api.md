@@ -179,7 +179,11 @@ pinned identity or protocol 2 with a protocol-3 identity, is malformed
 These failures leave the original snapshot intact and the receipt pending,
 and release the producer claim. Scheduling failures other than `ALREADY_EXISTS`,
 or transport failures during readback, remain retryable unavailability; they
-never acknowledge acceptance. A malformed **saved** snapshot is rejected before
+never acknowledge acceptance. Reconciliation reads use the public SDK transport
+without its high-level raw-error logging or text-based missing-instance detection.
+Only bounded RPC status diagnostics are logged; authentication, configured
+deadlines and owned-channel cleanup remain in effect. A malformed **saved**
+snapshot is rejected before
 scheduling with permanent `409 replay_unsafe: accepted start payload is malformed`,
 distinct from retained-evidence failures and legacy missing identity. It requires
 operator reconciliation rather than automatic retries or new identity generation.

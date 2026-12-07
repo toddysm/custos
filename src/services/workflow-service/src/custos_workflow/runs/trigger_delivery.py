@@ -321,10 +321,11 @@ class TriggerDeliveryController:
         Never compare through the legacy defaulting parser alone. Missing state,
         unknown status, wrong instance/name, malformed or divergent envelopes are
         conflicts with fixed diagnostics, not permission to create or acknowledge.
-        Native read failures propagate to the existing retryable transport mapping.
+        Native read failures use status-only diagnostics and propagate to the
+        existing retryable transport mapping.
         """
         state = await self.runtime.get_workflow_state(
-            GetRunStateRequest(instance_id=saved.run_id, fetch_payloads=True)
+            GetRunStateRequest(instance_id=saved.run_id, fetch_payloads=True, accepted_start=True)
         )
         if (
             state is None

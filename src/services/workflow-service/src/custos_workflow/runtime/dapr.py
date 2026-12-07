@@ -31,6 +31,7 @@ lowercase string names that surface in audit payloads).
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable
 from importlib.metadata import version
@@ -62,7 +63,8 @@ from dapr.ext.workflow import (
 )
 from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
 from dapr.ext.workflow._durabletask.internal.protos import CreateInstanceRequest
-from dapr.ext.workflow.util import getAddress
+from dapr.ext.workflow.util import get_grpc_channel_options, getAddress
+from dapr.ext.workflow.workflow_state import WorkflowState
 from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
 from google.protobuf.descriptor import FieldDescriptor
 
@@ -88,7 +90,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime, timedelta
 
-    from dapr.ext.workflow.workflow_state import WorkflowState
     from grpc import _CallFuture
 
     from custos_workflow.clients.activity_runtime import ActivityRuntimeClient
@@ -454,6 +455,7 @@ class WorkflowRuntime:
 # ---------------------------------------------------------------------------
 
 _Response = TypeVar("_Response")
+_LOGGER = logging.getLogger(__name__)
 
 
 def _verify_accepted_start_capability(
@@ -619,9 +621,41 @@ class WorkflowClient:
     async def get_workflow_state(self, request: GetRunStateRequest) -> RunState | None:
         """Fetch the current snapshot for ``request.instance_id``.
 
-        Returns ``None`` if Dapr has no record of the instance.
+        Accepted-start evidence uses the public SDK transport directly: only
+        an explicit absent-state response returns None, and RPC errors log only
+        a bounded status before propagating. This avoids high-level SDK logging
+        of raw backend details and text-based missing-instance detection.
+        Endpoint/TLS, authentication, configured deadlines, message-size limits
+        and owned-channel cleanup are preserved. Ordinary reads are unchanged.
         """
+        if request.accepted_start:
 
+            def _read() -> RunState | None:
+                """Read retained evidence off-loop without emitting SDK error details."""
+                endpoint = GrpcEndpoint(getAddress())
+                metadata = (
+                    [("dapr-api-token", settings.DAPR_API_TOKEN)]
+                    if settings.DAPR_API_TOKEN
+                    else None
+                )
+                with TaskHubGrpcClient(
+                    host_address=endpoint.endpoint,
+                    secure_channel=endpoint.tls,
+                    metadata=metadata,
+                    interceptors=[DaprClientTimeoutInterceptor()],
+                    channel_options=get_grpc_channel_options(),
+                ) as reader:
+                    try:
+                        state = reader.get_orchestration_state(
+                            request.instance_id, fetch_payloads=request.fetch_payloads
+                        )
+                    except grpc.RpcError as error:
+                        status = error.code().name if isinstance(error, grpc.Call) else "UNKNOWN"
+                        _LOGGER.warning("accepted-start state read failed: %s", status)
+                        raise
+                return _run_state_from_dapr(WorkflowState(state)) if state is not None else None
+
+            return await asyncio.to_thread(_read)
         client = self._ensure_client()
         state = await asyncio.to_thread(
             client.get_workflow_state,

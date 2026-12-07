@@ -456,7 +456,9 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
             str(WS), "version", {}, "start-key", until, execution_identity=identity
         )
         assert result is not None and result.run_id == derive_run_id(str(WS), "start-key")
-        readback.assert_awaited_once_with(GetRunStateRequest(run_id, fetch_payloads=True))
+        readback.assert_awaited_once_with(
+            GetRunStateRequest(run_id, fetch_payloads=True, accepted_start=True)
+        )
         sent = duplicate.call_args.args[0]
         assert sent.preserve_existing
         assert sent.input == json.loads(original.input_json)
@@ -606,7 +608,9 @@ async def test_duplicate_requires_complete_retained_accepted_envelope(
                 str(WS), "version", inputs, key, until, execution_identity=identity
             )
         assert "do-not-log" not in str(rejected.value)
-        readback.assert_awaited_once_with(GetRunStateRequest(run_id, fetch_payloads=True))
+        readback.assert_awaited_once_with(
+            GetRunStateRequest(run_id, fetch_payloads=True, accepted_start=True)
+        )
         assert duplicate.await_count == 1
         assert await provider.get_workflow_start(WS, run_id) == saved
         receipt = await provider.get_delivery(WS, "workflow-start", run_id)

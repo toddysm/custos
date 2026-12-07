@@ -6,17 +6,18 @@ exercise three guarantees:
 1. Importing :mod:`custos_workflow.runtime` and constructing
    :class:`WorkflowRuntime` / :class:`WorkflowClient` does not open a
    gRPC connection or attempt to reach the sidecar.
-2. Every :class:`WorkflowClient` method delegates to the underlying
+2. Ordinary :class:`WorkflowClient` methods delegate to the underlying
    :class:`dapr.ext.workflow.DaprWorkflowClient` with the expected
-   args, and returns whatever the SDK returns (transformed to a
-   :class:`RunState` for :meth:`get_workflow_state`).
+   args, and return whatever the SDK returns (transformed to a
+   :class:`RunState` for :meth:`get_workflow_state`). Accepted starts
+   and their evidence reads instead use the bundled public TaskHub client.
 3. Every :class:`WorkflowRuntime` method delegates to the underlying
    :class:`dapr.ext.workflow.WorkflowRuntime` and respects the
    idempotent start / shutdown contract.
 
-Lifecycle delegation uses SDK doubles. Durable-start tests instead send the
-actual installed SDK request to a loopback gRPC recorder; they do not certify
-a deployed Dapr runtime.
+Lifecycle delegation uses SDK doubles. Durable-start and accepted-read tests
+instead send the actual installed SDK request to a loopback gRPC recorder;
+they do not certify a deployed Dapr runtime.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import grpc
 import pytest
 from dapr.conf import settings
 from dapr.ext.workflow import WorkflowStatus
+from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
 from dapr.ext.workflow._durabletask.internal import protos as workflow_pb
 from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
 
@@ -136,6 +138,97 @@ async def test_get_workflow_state_returns_none_when_sdk_returns_none() -> None:
     result = await client.get_workflow_state(GetRunStateRequest(instance_id="missing"))
     assert result is None
     inner.get_workflow_state.assert_called_once_with("missing", fetch_payloads=True)
+
+
+@pytest.mark.parametrize(
+    ("status", "exists"),
+    [
+        (None, True),
+        (None, False),
+        (grpc.StatusCode.UNAVAILABLE, False),
+        (grpc.StatusCode.NOT_FOUND, False),
+    ],
+)
+async def test_accepted_read_uses_actual_sdk_without_private_error_output(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    status: grpc.StatusCode | None,
+    exists: bool,
+) -> None:
+    """Preserve authenticated SDK reads/deadlines/cleanup without logging private details."""
+    private = "synthetic-private-read-detail"
+    closed: list[TaskHubGrpcClient] = []
+    real_close = TaskHubGrpcClient.close
+
+    def close(reader: TaskHubGrpcClient) -> None:
+        """Observe actual owned-channel teardown without replacing it."""
+        closed.append(reader)
+        real_close(reader)
+
+    def read(request: Any, context: grpc.ServicerContext) -> Any:
+        """Return real SDK state or fail with private backend text on the wire."""
+        assert request.instanceId == "accepted-run" and request.getInputsAndOutputs
+        assert ("dapr-api-token", "synthetic-read-token") in context.invocation_metadata()
+        remaining = context.time_remaining()
+        assert remaining is not None and 0 < remaining <= 0.55
+        if status is not None:
+            detail = private + (
+                " no such instance exists" if status == grpc.StatusCode.NOT_FOUND else ""
+            )
+            context.abort(status, detail)
+        response = workflow_pb.GetInstanceResponse(exists=exists)
+        if exists:
+            response.workflowState.name = "workflow"
+            response.workflowState.workflowStatus = workflow_pb.ORCHESTRATION_STATUS_RUNNING
+            response.workflowState.input.value = '{"accepted":true}'
+        return response
+
+    monkeypatch.setattr(TaskHubGrpcClient, "close", close)
+    caplog.set_level("WARNING")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        server = grpc.server(executor)
+        server.add_generic_rpc_handlers(
+            (
+                grpc.method_handlers_generic_handler(
+                    "TaskHubSidecarService",
+                    {
+                        "GetInstance": grpc.unary_unary_rpc_method_handler(
+                            read,
+                            request_deserializer=workflow_pb.GetInstanceRequest.FromString,
+                            response_serializer=workflow_pb.GetInstanceResponse.SerializeToString,
+                        )
+                    },
+                ),
+            )
+        )
+        port = server.add_insecure_port("127.0.0.1:0")
+        assert port
+        monkeypatch.setattr(settings, "DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
+        monkeypatch.setattr(settings, "DAPR_API_TOKEN", "synthetic-read-token")
+        monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", "0.5")
+        server.start()
+        client = WorkflowClient()
+        try:
+            request = GetRunStateRequest("accepted-run", accepted_start=True)
+            if status is not None:
+                with pytest.raises(grpc.RpcError) as failed:
+                    await client.get_workflow_state(request)
+                assert isinstance(failed.value, grpc.Call) and failed.value.code() == status
+                assert f"accepted-start state read failed: {status.name}" in caplog.text
+            else:
+                state = await client.get_workflow_state(request)
+                if exists:
+                    assert state is not None and state.status is RunStatus.RUNNING
+                    assert state.serialized_input == '{"accepted":true}'
+                else:
+                    assert state is None
+        finally:
+            await client.aclose()
+            server.stop(0).wait(timeout=5)
+    assert len(closed) == 1
+    captured = capfd.readouterr()
+    assert private not in caplog.text + captured.out + captured.err
 
 
 @pytest.fixture
