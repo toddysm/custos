@@ -114,7 +114,9 @@ uncertain start, preserve the original accepted snapshot, receipt, key and Dapr
 history for reconciliation; do not purge history, invent a new key, blindly
 resubmit, or convert every `ALREADY_EXISTS` response into success. A separate
 native proof now establishes strict no-replacement on official Dapr 1.19.3
-with bundled Python client 1.19.0; this is not successful receipt recovery.
+with bundled Python client 1.19.0. Receipt recovery additionally verifies the
+original workflow name, instance identity and complete accepted envelope through
+public retained-state readback before completing the existing receipt.
 The three `WF_ACCEPTED_START_*` safety settings stay empty/false in every
 shipped profile; this refuses initial preserved starts too, not only retries.
 Disabled or incompatible configuration returns a permanent conflict rather than
@@ -124,8 +126,12 @@ certified. The owned disposable deployment-smoke overlay alone attests those
 conditions for its pinned `workflow-service` app; actual authenticated metadata
 is still checked on every start. Its active/completed duplicate probes require
 native `ALREADY_EXISTS`. Its separate lost-acknowledgement recovery assertion
-remains a blocking gate until verified accepted-envelope reconciliation lands;
-passing native duplicate refusal does not make that gate successful. The
+requires successful verified reconciliation; passing native duplicate refusal
+alone does not make that gate successful. Integrated/deployed acceptance and
+final recovery documentation remain tracked under
+[#1074](https://github.com/toddysm/custos/issues/1074), separately from the
+implemented reconciliation and disposable smoke evidence; neither certifies a
+production scope. The
 [native compatibility probe and upstream dependency](../../developers/workflow-api.md#real-runtime-public-start-compatibility-gate)
 document the bounded local reproducer; passing readiness or Helm tests alone
 does not clear this blocker or authorize another deployment.

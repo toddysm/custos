@@ -515,8 +515,11 @@ Starts use the original deterministic run ID and a separately persisted logical
 accepted-start identity; Dapr's native execution ID may differ. The selected
 1.19.3 runtime and bundled Python 1.19.0 client can enforce strict public
 instance-ID uniqueness, preserving native history and one effect under retries.
-This returns `ALREADY_EXISTS`, not an acknowledgement of the accepted request.
-Verified reconciliation remains #1073 and production recovery stays default-off.
+`ALREADY_EXISTS` alone is not an acknowledgement of the accepted request.
+The delivery controller acknowledges a retry only after public retained-state
+readback verifies the original workflow name, instance identity and complete
+canonical accepted envelope. Missing, malformed or conflicting evidence fails
+closed; transport uncertainty remains retryable. Production recovery stays default-off.
 See the [safety scope and distinct native gates](workflow-api.md#real-runtime-public-start-compatibility-gate);
 do not certify durable receiver retry safety from SDK or actor-level tests.
 The original 1.18.9 failure and identity-equality assertion remain preserved.
