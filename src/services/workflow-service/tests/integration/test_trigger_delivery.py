@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
+import grpc
 import pytest
 from asyncpg.pool import Pool
 from custos_callctx.execution import ExecutionIdentity
@@ -44,7 +45,7 @@ from custos_workflow.clients.trigger import (
 from custos_workflow.document import WorkflowDocument
 from custos_workflow.providers import _InProcessMetadataStoreProvider
 from custos_workflow.runs.controller import InMemoryLifecycleEventPublisher, WorkflowVersion
-from custos_workflow.runs.errors import RunStateConflictError
+from custos_workflow.runs.errors import RunStateConflictError, WorkflowRuntimeUnavailableError
 from custos_workflow.runs.ids import derive_run_id
 from custos_workflow.runs.orchestrator import WORKFLOW_NAME, make_run_orchestrator
 from custos_workflow.runs.step_handler import NoopStepHandler
@@ -54,6 +55,7 @@ from custos_workflow.runtime._common import (
     AcceptedStartDisabledError,
     GetRunStateRequest,
     RaiseRunEventRequest,
+    RunStatus,
     ScheduleWorkflowRequest,
 )
 from custos_workflow.runtime.fake import FakeWorkflowClient, FakeWorkflowRuntime
@@ -321,6 +323,46 @@ class AmbiguousClient(FakeWorkflowClient):
         self.buffered.clear()
 
 
+class RuntimeRpcError(grpc.RpcError, grpc.Call):
+    """Supply a native status without coupling controller tests to gRPC internals."""
+
+    def __init__(self, status: grpc.StatusCode) -> None:
+        """Retain a bounded status, not a payload-bearing transport message."""
+        self.status = status
+
+    def code(self) -> grpc.StatusCode:
+        """Return the transport code that gates duplicate reconciliation."""
+        return self.status
+
+    def initial_metadata(self) -> tuple[()]:
+        """Return no headers for this completed synthetic call."""
+        return ()
+
+    def trailing_metadata(self) -> tuple[()]:
+        """Return no trailers for this completed synthetic call."""
+        return ()
+
+    def details(self) -> str:
+        """Expose a fixed diagnostic rather than payload-bearing error text."""
+        return "synthetic runtime status"
+
+    def is_active(self) -> bool:
+        """Model a completed failed call."""
+        return False
+
+    def time_remaining(self) -> float:
+        """Model an ended call with no remaining deadline."""
+        return 0
+
+    def cancel(self) -> bool:
+        """A completed failed call cannot be cancelled."""
+        return False
+
+    def add_callback(self, callback: Callable[[], None]) -> bool:
+        """Reject callback registration after synthetic call completion."""
+        return False
+
+
 async def setup_runtime(
     harness: Harness,
 ) -> tuple[FakeWorkflowRuntime, AmbiguousClient, FakeTriggerServiceClient]:
@@ -375,9 +417,9 @@ async def test_disabled_start_is_permanent_and_releases_delivery_claim(
 
 @pytest.mark.parametrize("execution", [False, True])
 async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
-    harness: Harness, execution: bool
+    harness: Harness, execution: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Restarted controllers recover persisted inputs and never recreate the already-started run."""
+    """Verify a strict duplicate through a fresh client before receipt/lifecycle completion."""
     runtime, client, trigger = await setup_runtime(harness)
     identity = ExecutionIdentity(str(WS), "executor", "stable") if execution else None
     try:
@@ -390,17 +432,23 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
         )
         until = await harness.delivery.delivery_now() + timedelta(days=30)
         client.fail_start = True
-        from custos_workflow.runs.errors import WorkflowRuntimeUnavailableError
-
         with pytest.raises(WorkflowRuntimeUnavailableError):
             await controller.start(
                 str(WS), version(), {}, "start-key", until, execution_identity=identity
             )
         metadata, provider = harness.restart()
+        run_id = str(derive_run_id(str(WS), "start-key"))
+        original = await provider.get_workflow_start(WS, run_id)
+        assert original is not None
+        fresh = FakeWorkflowClient(runtime=runtime)
+        duplicate = AsyncMock(side_effect=RuntimeRpcError(grpc.StatusCode.ALREADY_EXISTS))
+        readback = AsyncMock(wraps=fresh.get_workflow_state)
+        monkeypatch.setattr(fresh, "schedule_new_workflow", duplicate)
+        monkeypatch.setattr(fresh, "get_workflow_state", readback)
         restarted = TriggerDeliveryController(
             provider,
             InProcessRunStore(metadata),
-            client,
+            fresh,
             InMemoryActivityTypeRegistry({}),
             InMemoryLifecycleEventPublisher(),
         )
@@ -408,6 +456,17 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
             str(WS), "version", {}, "start-key", until, execution_identity=identity
         )
         assert result is not None and result.run_id == derive_run_id(str(WS), "start-key")
+        readback.assert_awaited_once_with(GetRunStateRequest(run_id, fetch_payloads=True))
+        sent = duplicate.call_args.args[0]
+        assert sent.preserve_existing
+        assert sent.input == json.loads(original.input_json)
+        assert sent.execution_id == sent.input["runtime_execution_id"]
+        replay = await restarted.lookup_start(
+            str(WS), "version", {}, "start-key", until, execution_identity=identity
+        )
+        assert replay == result and duplicate.await_count == 1
+        receipt = await provider.get_delivery(WS, "workflow-start", run_id)
+        assert receipt is not None and receipt.completed
         assert len(trigger.register_calls) == 1
         assert trigger.register_calls[0].delivery_protocol == 2
         mirrors = await DurableResumeMirrorRepository(provider, str(WS)).list_open(
@@ -419,10 +478,196 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
         assert mirrors[0].execution_identity == identity
         assert trigger.register_calls[0].execution_identity == identity
         saved = await provider.get_workflow_start(WS, str(result.run_id))
-        assert saved is not None
+        assert saved == original
         snapshot = json.loads(saved.input_json)
         assert snapshot["delivery_protocol"] == (3 if execution else 2)
         assert snapshot.get("execution_identity") == expected_identity
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("difference", "expected_code"),
+    [
+        ("logical-identity", "conflict"),
+        ("workspace", "unverifiable"),
+        ("version", "conflict"),
+        ("graph", "conflict"),
+        ("business-input", "conflict"),
+        ("boolean-for-number", "conflict"),
+        ("idempotency-key", "conflict"),
+        ("protocol", "unverifiable"),
+        ("execution-identity", "conflict"),
+        ("missing-inputs", "unverifiable"),
+        ("missing-key", "unverifiable"),
+        ("missing-protocol", "unverifiable"),
+        ("missing-identity", "unverifiable"),
+        ("malformed-identity", "unverifiable"),
+        ("null-inputs", "unverifiable"),
+        ("extra-field", "unverifiable"),
+        ("duplicate-field", "unverifiable"),
+        ("nonfinite-input", "unverifiable"),
+        ("non-object", "unverifiable"),
+        ("invalid-json", "unverifiable"),
+        ("instance", "conflict"),
+        ("name", "conflict"),
+        ("missing-state", "unverifiable"),
+        ("missing-payload", "unverifiable"),
+        ("unknown-status", "unverifiable"),
+    ],
+)
+async def test_duplicate_requires_complete_retained_accepted_envelope(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, difference: str, expected_code: str
+) -> None:
+    """Missing or conflicting evidence keeps acceptance pending and releases its claim."""
+    runtime, lossy, _ = await setup_runtime(harness)
+    identity = ExecutionIdentity(str(WS), "executor", "stable")
+    inputs = {"number": 1, "private": "do-not-log"}
+    until = await harness.delivery.delivery_now() + timedelta(days=30)
+    key = "retained-conflict"
+    run_id = str(derive_run_id(str(WS), key))
+    lossy.fail_start = True
+    first = TriggerDeliveryController(
+        harness.delivery,
+        InProcessRunStore(harness.metadata),
+        lossy,
+        InMemoryActivityTypeRegistry({}),
+        InMemoryLifecycleEventPublisher(),
+    )
+    try:
+        with pytest.raises(WorkflowRuntimeUnavailableError):
+            await first.start(str(WS), version(), inputs, key, until, execution_identity=identity)
+        saved = await harness.delivery.get_workflow_start(WS, run_id)
+        state = await lossy.get_workflow_state(GetRunStateRequest(run_id))
+        assert saved is not None and state is not None
+        retained = json.loads(saved.input_json)
+        changed = {
+            "logical-identity": ("runtime_execution_id", "other-logical-id"),
+            "workspace": ("workspace_id", "other-workspace"),
+            "version": ("workflow_version_id", "other-version"),
+            "graph": ("compiled_graph_json", "{}"),
+            "business-input": ("inputs", {"number": 2, "private": "do-not-log"}),
+            "boolean-for-number": ("inputs", {"number": True, "private": "do-not-log"}),
+            "idempotency-key": ("idempotency_key", "other-key"),
+            "protocol": ("delivery_protocol", 2),
+            "execution-identity": (
+                "execution_identity",
+                ExecutionIdentity(str(WS), "other-executor", "stable").to_dict(),
+            ),
+            "malformed-identity": ("execution_identity", ["do-not-log"]),
+            "null-inputs": ("inputs", None),
+            "extra-field": ("unexpected", "do-not-log"),
+            "nonfinite-input": ("inputs", {"number": float("nan")}),
+        }
+        missing = {
+            "missing-inputs": "inputs",
+            "missing-key": "idempotency_key",
+            "missing-protocol": "delivery_protocol",
+            "missing-identity": "runtime_execution_id",
+        }
+        if difference in changed:
+            field, value = changed[difference]
+            retained[field] = value
+        elif difference in missing:
+            retained.pop(missing[difference])
+        payload = json.dumps(retained)
+        if difference == "duplicate-field":
+            payload = payload[:-1] + ', "inputs": {}}'
+        elif difference == "non-object":
+            payload = '["do-not-log"]'
+        elif difference == "invalid-json":
+            payload = '{"do-not-log":'
+        state = replace(state, serialized_input=payload)
+        if difference == "instance":
+            state = replace(state, instance_id="other-instance")
+        elif difference == "name":
+            state = replace(state, name="other-workflow")
+        elif difference == "missing-payload":
+            state = replace(state, serialized_input=None)
+        elif difference == "unknown-status":
+            state = replace(state, status=RunStatus.UNKNOWN)
+        fresh = FakeWorkflowClient(runtime=runtime)
+        duplicate = AsyncMock(side_effect=RuntimeRpcError(grpc.StatusCode.ALREADY_EXISTS))
+        readback = AsyncMock(return_value=None if difference == "missing-state" else state)
+        monkeypatch.setattr(fresh, "schedule_new_workflow", duplicate)
+        monkeypatch.setattr(fresh, "get_workflow_state", readback)
+        metadata, provider = harness.restart()
+        restarted = TriggerDeliveryController(
+            provider,
+            InProcessRunStore(metadata),
+            fresh,
+            InMemoryActivityTypeRegistry({}),
+            InMemoryLifecycleEventPublisher(),
+        )
+        with pytest.raises(
+            RunStateConflictError, match=f"^accepted_start_{expected_code}:"
+        ) as rejected:
+            await restarted.lookup_start(
+                str(WS), "version", inputs, key, until, execution_identity=identity
+            )
+        assert "do-not-log" not in str(rejected.value)
+        readback.assert_awaited_once_with(GetRunStateRequest(run_id, fetch_payloads=True))
+        assert duplicate.await_count == 1
+        assert await provider.get_workflow_start(WS, run_id) == saved
+        receipt = await provider.get_delivery(WS, "workflow-start", run_id)
+        assert receipt is not None and not receipt.completed
+        reclaimed = await provider.reserve_delivery(
+            WS, "workflow-start", run_id, saved.request_hash, until
+        )
+        assert reclaimed.epoch == receipt.epoch + 1
+        original = await lossy.get_workflow_state(GetRunStateRequest(run_id))
+        assert original is not None and original.serialized_input is not None
+        assert json.loads(original.serialized_input) == json.loads(saved.input_json)
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("phase", "failure"),
+    [
+        ("schedule", RuntimeRpcError(grpc.StatusCode.UNAVAILABLE)),
+        ("schedule", RuntimeRpcError(grpc.StatusCode.DEADLINE_EXCEEDED)),
+        ("schedule", grpc.RpcError()),
+        ("schedule", TimeoutError()),
+        ("readback", RuntimeRpcError(grpc.StatusCode.UNAVAILABLE)),
+        ("readback", grpc.RpcError()),
+        ("readback", TimeoutError()),
+        ("readback", OSError()),
+    ],
+)
+async def test_uncertain_start_or_readback_is_never_reconciled(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, phase: str, failure: Exception
+) -> None:
+    """Only duplicate status permits readback; unavailable reads release the claim for retry."""
+    runtime, client, _ = await setup_runtime(harness)
+    schedule = AsyncMock(
+        side_effect=failure
+        if phase == "schedule"
+        else RuntimeRpcError(grpc.StatusCode.ALREADY_EXISTS)
+    )
+    readback = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(client, "schedule_new_workflow", schedule)
+    monkeypatch.setattr(client, "get_workflow_state", readback)
+    controller = TriggerDeliveryController(
+        harness.delivery,
+        InProcessRunStore(harness.metadata),
+        client,
+        InMemoryActivityTypeRegistry({}),
+        InMemoryLifecycleEventPublisher(),
+    )
+    until = await harness.delivery.delivery_now() + timedelta(days=30)
+    try:
+        with pytest.raises(WorkflowRuntimeUnavailableError):
+            await controller.start(str(WS), version(), {}, "uncertain", until)
+        assert readback.await_count == (1 if phase == "readback" else 0)
+        run_id = str(derive_run_id(str(WS), "uncertain"))
+        saved = await harness.delivery.get_workflow_start(WS, run_id)
+        receipt = await harness.delivery.get_delivery(WS, "workflow-start", run_id)
+        assert saved is not None and receipt is not None and not receipt.completed
+        reclaimed = await harness.delivery.reserve_delivery(
+            WS, "workflow-start", run_id, saved.request_hash, until
+        )
+        assert reclaimed.epoch == receipt.epoch + 1
     finally:
         await runtime.shutdown()
 
@@ -459,6 +704,47 @@ async def test_unprotected_legacy_start_is_not_rescheduled(
     with pytest.raises(RunStateConflictError, match="replay_unsafe"):
         await controller.lookup_start(str(WS), "version", {}, "legacy-pending", until)
     schedule.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "field", ["runtime_execution_id", "compiled_graph_json", "idempotency_key"]
+)
+async def test_malformed_accepted_snapshot_is_not_normalized_into_a_start(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Malformed persisted fields must not acquire parser defaults or reach creation."""
+    original_put = harness.delivery.put_workflow_start
+
+    async def put_malformed(run: Run, saved: WorkflowStart) -> WorkflowStart:
+        """Model an older invalid snapshot without changing the saved request fingerprint."""
+        payload = json.loads(saved.input_json)
+        payload[field] = None if field != "runtime_execution_id" else 42
+        return await original_put(run, replace(saved, input_json=json.dumps(payload)))
+
+    monkeypatch.setattr(harness.delivery, "put_workflow_start", put_malformed)
+    runtime = FakeWorkflowRuntime()
+    client = FakeWorkflowClient(runtime=runtime)
+    schedule = AsyncMock(wraps=client.schedule_new_workflow)
+    monkeypatch.setattr(client, "schedule_new_workflow", schedule)
+    controller = TriggerDeliveryController(
+        harness.delivery,
+        InProcessRunStore(harness.metadata),
+        client,
+        InMemoryActivityTypeRegistry({}),
+        InMemoryLifecycleEventPublisher(),
+    )
+    until = await harness.delivery.delivery_now() + timedelta(days=30)
+    with pytest.raises(RunStateConflictError, match="replay_unsafe"):
+        await controller.start(str(WS), version(), {}, "malformed-snapshot", until)
+    schedule.assert_not_awaited()
+    run_id = str(derive_run_id(str(WS), "malformed-snapshot"))
+    saved = await harness.delivery.get_workflow_start(WS, run_id)
+    receipt = await harness.delivery.get_delivery(WS, "workflow-start", run_id)
+    assert saved is not None and receipt is not None and not receipt.completed
+    reclaimed = await harness.delivery.reserve_delivery(
+        WS, "workflow-start", run_id, saved.request_hash, until
+    )
+    assert reclaimed.epoch == receipt.epoch + 1
 
 
 async def test_run_lists_do_not_hydrate_durable_graphs(

@@ -2,7 +2,8 @@
 
 The owned fixture is the only writer to isolated in-memory actor history. It
 never purges that history while retries are possible. This proves runtime
-feasibility, not production receipt reconciliation or deployed acceptance.
+feasibility and fresh PostgreSQL-provider receipt recovery with a synthetic
+workflow worker, not deployed application acceptance.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import asyncio
 import hashlib
 import json
 import time
+from contextlib import AsyncExitStack
+from datetime import timedelta
 from importlib.metadata import version
 from pathlib import Path
 from threading import Lock
@@ -19,10 +22,19 @@ from uuid import uuid4
 
 import grpc
 import pytest
+from custos_callctx.execution import ExecutionIdentity
+from custos_spl.errors import LeaseBusy
+from custos_spl.interfaces.delivery import DeliveryStateProvider
 from dapr.ext.workflow import DaprWorkflowContext, WorkflowActivityContext
 from dapr.ext.workflow._durabletask.internal import protos
 
-from custos_workflow.runs.orchestrator import RunInput
+from custos_workflow.bindings.registry import InMemoryActivityTypeRegistry
+from custos_workflow.runs.controller import InMemoryLifecycleEventPublisher, RunRef
+from custos_workflow.runs.errors import WorkflowRuntimeUnavailableError
+from custos_workflow.runs.ids import derive_run_id
+from custos_workflow.runs.orchestrator import WORKFLOW_NAME, RunInput
+from custos_workflow.runs.store import InProcessRunStore
+from custos_workflow.runs.trigger_delivery import TriggerDeliveryController
 from custos_workflow.runtime import (
     GetRunStateRequest,
     RaiseRunEventRequest,
@@ -32,12 +44,15 @@ from custos_workflow.runtime import (
     WorkflowRuntime,
 )
 from custos_workflow.runtime import dapr as transport
+from tests.integration.conftest import ProviderFactory
 from tests.integration.test_dapr_public_start_runtime import (
     _wait_state,
 )
 from tests.integration.test_dapr_public_start_runtime import (
     native_dapr as native_dapr,
 )
+from tests.integration.test_trigger_delivery import WS
+from tests.integration.test_trigger_delivery import version as delivery_version
 
 pytestmark = pytest.mark.integration
 
@@ -236,6 +251,190 @@ async def test_strict_public_start_never_replaces_accepted_execution(
         assert report["nativeExecutionRetained"], "strict retry replaced native execution"
         assert report["historyRetained"], "strict retry replaced native history"
         assert effects == 1, "accepted workflow executed more than once"
+    except grpc.RpcError as error:
+        raise AssertionError(f"native public runtime status: {error.code().name}") from None
+    finally:
+        await worker.shutdown()
+
+
+@pytest.mark.parametrize("terminal", [False, True], ids=["active", "completed"])
+@pytest.mark.parametrize("execution", [False, True], ids=["trigger", "caller-bound"])
+async def test_lost_ack_recovers_with_fresh_providers_and_native_history(
+    strict_runtime: tuple[str, str, str],
+    metadata_provider_factory: ProviderFactory,
+    terminal: bool,
+    execution: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recover real acceptance via fresh public clients and independent PostgreSQL pools.
+
+    Only the acknowledged-response loss is injected. Real strict creation,
+    retained-input reads, durable snapshot/receipt storage and activity effects
+    must converge without replacing native history or recompiling accepted input.
+    """
+    endpoint, token, runtime_version = strict_runtime
+    key = str(uuid4())
+    instance = str(derive_run_id(str(WS), key))
+    effects = 0
+    lock = Lock()
+    duplicate_statuses: list[str] = []
+    identity = ExecutionIdentity(str(WS), "executor", "stable") if execution else None
+    real_schedule = WorkflowClient.schedule_new_workflow
+
+    async def observe(self: WorkflowClient, request: ScheduleWorkflowRequest) -> str:
+        """Retain native statuses only, without substituting scheduling or readback."""
+        try:
+            return await real_schedule(self, request)
+        except grpc.RpcError as error:
+            duplicate_statuses.append(error.code().name)
+            raise
+
+    monkeypatch.setattr(WorkflowClient, "schedule_new_workflow", observe)
+
+    def effect(_ctx: WorkflowActivityContext, _payload: Any) -> None:
+        """Count actual activity dispatch rather than orchestrator replay."""
+        nonlocal effects
+        with lock:
+            effects += 1
+
+    def waiting(ctx: DaprWorkflowContext, payload: Any) -> Any:
+        """Perform one synthetic effect and retain history until explicitly completed."""
+        yield ctx.call_activity(effect, input=payload)
+        yield ctx.wait_for_external_event("finish")
+
+    class LostAckClient(WorkflowClient):
+        """Discard the initial scheduling response only after actual runtime acceptance."""
+
+        acknowledgement_lost = False
+
+        async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
+            """Keep durable acceptance pending even when native history has completed."""
+            result = await super().schedule_new_workflow(request)
+            await _wait_state(result, RunStatus.RUNNING)
+            async with asyncio.timeout(20):
+                while effects != 1:
+                    await asyncio.sleep(0.05)
+            if terminal:
+                await self.raise_workflow_event(
+                    RaiseRunEventRequest(instance_id=result, event_name="finish")
+                )
+                await _wait_state(result, RunStatus.COMPLETED)
+            self.acknowledgement_lost = True
+            raise OSError("controlled loss after real accepted scheduling")
+
+    worker = WorkflowRuntime()
+    worker.register_workflow(waiting, name=WORKFLOW_NAME)
+    worker.register_activity(effect)
+    try:
+        await worker.start()
+        assert await worker.wait_for_worker_ready(timeout=15), "native worker not ready"
+        async with AsyncExitStack() as cleanup:
+            initial_metadata = await metadata_provider_factory()
+            assert isinstance(initial_metadata, DeliveryStateProvider)
+            lossy = LostAckClient()
+            cleanup.push_async_callback(lossy.aclose)
+            publisher = InMemoryLifecycleEventPublisher()
+            initial = TriggerDeliveryController(
+                initial_metadata,
+                InProcessRunStore(initial_metadata),
+                lossy,
+                InMemoryActivityTypeRegistry({}),
+                publisher,
+            )
+            until = await initial_metadata.delivery_now() + timedelta(days=30)
+            with pytest.raises(WorkflowRuntimeUnavailableError) as lost:
+                await initial.start(
+                    str(WS),
+                    delivery_version(),
+                    {"order": 1},
+                    key,
+                    until,
+                    execution_identity=identity,
+                )
+            assert lossy.acknowledgement_lost, "did not reach injected acknowledgement loss"
+            assert type(lost.value.__cause__) is OSError, "unexpected scheduling failure"
+            expected_status = RunStatus.COMPLETED if terminal else RunStatus.RUNNING
+            accepted_state = await lossy.get_workflow_state(GetRunStateRequest(instance))
+            assert accepted_state is not None and accepted_state.status is expected_status
+            saved = await initial_metadata.get_workflow_start(WS, instance)
+            pending = await initial_metadata.get_delivery(WS, "workflow-start", instance)
+            assert saved is not None and pending is not None and not pending.completed
+            queued = await initial.store.get_run(str(WS), derive_run_id(str(WS), key))
+            assert queued is not None and queued.status.value == "queued"
+            before = await asyncio.to_thread(_history, endpoint, token, instance)
+            await lossy.aclose()
+            controllers = []
+            for _ in range(2):
+                metadata = await metadata_provider_factory()
+                assert isinstance(metadata, DeliveryStateProvider)
+                assert metadata is not initial_metadata
+                client = WorkflowClient()
+                cleanup.push_async_callback(client.aclose)
+                controllers.append(
+                    TriggerDeliveryController(
+                        metadata,
+                        InProcessRunStore(metadata),
+                        client,
+                        InMemoryActivityTypeRegistry({}),
+                        publisher,
+                    )
+                )
+            outcomes = await asyncio.gather(
+                *(
+                    controller.lookup_start(
+                        str(WS),
+                        "version",
+                        {"order": 1},
+                        key,
+                        until,
+                        execution_identity=identity,
+                    )
+                    for controller in controllers
+                ),
+                return_exceptions=True,
+            )
+            recovered = [outcome for outcome in outcomes if isinstance(outcome, RunRef)]
+            assert recovered, "no fresh provider recovered the original acceptance"
+            assert all(isinstance(outcome, (RunRef, LeaseBusy)) for outcome in outcomes)
+            for controller in controllers:
+                result = await controller.lookup_start(
+                    str(WS), "version", {"order": 1}, key, until, execution_identity=identity
+                )
+                assert result == recovered[0] and str(result.run_id) == instance
+                assert await controller.provider.get_workflow_start(WS, instance) == saved
+                done = await controller.provider.get_delivery(WS, "workflow-start", instance)
+                assert done is not None and done.completed and done.epoch > pending.epoch
+                assert done.retain_until >= pending.retain_until
+            after = await asyncio.to_thread(_history, endpoint, token, instance)
+            recovered_state = await controllers[0].runtime.get_workflow_state(
+                GetRunStateRequest(instance)
+            )
+            assert recovered_state is not None and recovered_state.status is expected_status
+            assert before == after, "recovery replaced native execution or changed history"
+            assert effects == 1, "recovery duplicated the actual activity effect"
+            assert duplicate_statuses and all(s == "ALREADY_EXISTS" for s in duplicate_statuses)
+            print(
+                "DAPR_ACCEPTED_RECOVERY_EVIDENCE "
+                + json.dumps(
+                    {
+                        "operation": "completed-recovery" if terminal else "active-recovery",
+                        "runtime": runtime_version,
+                        "coreSdk": version("dapr"),
+                        "deliveryProtocol": 3 if execution else 2,
+                        "freshPostgresProviders": len(controllers),
+                        "nativeStatuses": duplicate_statuses,
+                        "nativeStatusBeforeRecovery": accepted_state.status.value,
+                        "nativeStatusAfterRecovery": recovered_state.status.value,
+                        "acknowledgementLossInjected": lossy.acknowledgement_lost,
+                        "snapshotDigest": _digest(json.loads(saved.input_json)),
+                        "nativeExecutionRetained": before[0] == after[0],
+                        "nativeHistoryRetained": before[2] == after[2],
+                        "receiptCompleted": True,
+                        "activityEffects": effects,
+                    },
+                    sort_keys=True,
+                )
+            )
     except grpc.RpcError as error:
         raise AssertionError(f"native public runtime status: {error.code().name}") from None
     finally:

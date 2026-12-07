@@ -160,10 +160,31 @@ Protocol provenance is SDK commit
 commit `68be09ef7e29a1e60af88cea580815df6e85b50e`.
 
 Strict retries return `ALREADY_EXISTS`, including after completion. This proves
-no replacement, **not successful recovery**. Verified comparison of the complete
-accepted envelope and receipt recovery remains
-[#1073](https://github.com/toddysm/custos/issues/1073); integrated/deployed
-acceptance remains separate. Never acknowledge every `ALREADY_EXISTS`.
+no replacement, **not successful recovery by itself**. The delivery controller
+then reads the retained instance through the public client with payloads enabled.
+It requires the original instance ID, registered workflow name and full canonical
+accepted envelope: logical start identity, workspace, workflow version, compiled
+graph, business inputs, idempotency key, delivery protocol and pinned execution
+identity where present. It never recompiles from current configuration or retries
+an unprotected creation. Only a verified match completes the existing
+receipt/lifecycle flow; the compiled graph retains its original byte-stable string.
+
+Well-formed but conflicting retained evidence returns the existing 409 conflict with
+`accepted_start_conflict`; missing, unknown or malformed retained evidence uses
+`accepted_start_unverifiable`. Duplicate JSON keys, nonfinite numbers, omitted
+fields, type coercion and unknown envelope fields are rejected, not defaulted away.
+An internally inconsistent envelope, such as a workspace that differs from its
+pinned identity or protocol 2 with a protocol-3 identity, is malformed
+(`accepted_start_unverifiable`), not a verified conflicting request.
+These failures leave the original snapshot intact and the receipt pending,
+and release the producer claim. Scheduling failures other than `ALREADY_EXISTS`,
+or transport failures during readback, remain retryable unavailability; they
+never acknowledge acceptance. A malformed **saved** snapshot is rejected before
+scheduling with permanent `409 replay_unsafe: accepted start payload is malformed`,
+distinct from retained-evidence failures and legacy missing identity. It requires
+operator reconciliation rather than automatic retries or new identity generation.
+Integrated/deployed acceptance remains separate
+under [#1074](https://github.com/toddysm/custos/issues/1074).
 
 All shipped profiles disable preserved starts, including the first version-2
 receiver or opted-in public start, not only recovery. Before every preserved creation,
@@ -249,6 +270,7 @@ it attests no deployed scope. From the current checkout:
 
 ```bash
 CUSTOS_DAPR_TEST_BIN=/path/to/verified-1.19.3-bin \
+  CUSTOS_PG_DSN=postgresql://testuser:testpass@localhost:5432/custos_test \
   python -m pytest -c src/services/workflow-service/pyproject.toml \
   src/services/workflow-service/tests/integration/test_dapr_strict_start_runtime.py \
   -m integration --no-cov -q -s --tb=no
@@ -259,10 +281,22 @@ two concurrent native `ALREADY_EXISTS` results, identical before/after native
 execution and history digests, the exact persisted accepted input, and one real
 activity effect. `DAPR_STRICT_START_EVIDENCE` contains only fixed operation/status
 labels, source/version/probe hashes, safe equality flags/digests and counts.
-The persisted fixture envelope uses `RunInput`; it is not a substitute for the
-fresh production-provider/lost-acknowledgement tests assigned to #1073.
-The native hosted job runs the same behavioral gate, without deploying a cluster.
-Local native proof is not mutual-TLS, deployed or receiver acceptance.
+The same file also loses the actual initial acknowledgement while leaving
+acceptance pending, then recovers active and completed executions with fresh
+production public clients and independent PostgreSQL pools for both protocol-2
+Trigger and protocol-3 caller-bound envelopes. Concurrent
+recovery must complete the original fenced receipt, preserve the saved snapshot
+and native history, and produce exactly one activity effect.
+`DAPR_ACCEPTED_RECOVERY_EVIDENCE` records only bounded statuses, counts, versions
+and equality/digest evidence. The supplied PostgreSQL database must be disposable:
+the existing test fixture drops its Custos schemas and reapplies migrations.
+Without that database, only the strict runtime tests can run independently
+(`-k never_replaces`).
+
+The native hosted job runs both gates with its own PostgreSQL service, without
+deploying an application cluster. The synthetic workflow worker and in-process
+lifecycle publisher isolate runtime/receipt behavior; they are not the deployed
+application, mutual-TLS or full receiver acceptance.
 
 Completed receipt replays and terminal metadata recovery remain available for
 older snapshots. A pending older snapshot without a persisted execution ID
