@@ -33,6 +33,7 @@ import pytest
 from dapr.conf import settings
 from dapr.ext.workflow import WorkflowStatus
 from dapr.ext.workflow._durabletask.internal import protos as workflow_pb
+from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
 
 from custos_workflow.runtime import (
     GetRunStateRequest,
@@ -45,6 +46,7 @@ from custos_workflow.runtime import (
     WorkflowClient,
     WorkflowRuntime,
 )
+from custos_workflow.runtime import dapr as transport
 from custos_workflow.runtime.dapr import dapr_status_to_run_status
 
 # ---------------------------------------------------------------------------
@@ -136,8 +138,14 @@ async def test_get_workflow_state_returns_none_when_sdk_returns_none() -> None:
 
 
 @pytest.fixture
+def runtime_metadata() -> GetMetadataResponse:
+    """Supply mutable target metadata so mixed-server failures use the real wire."""
+    return GetMetadataResponse(id="strict-test-scope", runtime_version="1.19.3")
+
+
+@pytest.fixture
 def start_requests(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, runtime_metadata: GetMetadataResponse
 ) -> Iterator[list[tuple[Any, tuple[tuple[str, str | bytes], ...]]]]:
     """Record actual SDK protobufs and authentication on an owned loopback-only server."""
     requests: list[tuple[Any, tuple[tuple[str, str | bytes], ...]]] = []
@@ -146,6 +154,13 @@ def start_requests(
         """Acknowledge the real wire request without modeling runtime deduplication."""
         requests.append((request, tuple(context.invocation_metadata())))
         return workflow_pb.CreateInstanceResponse(instanceId=request.instanceId)
+
+    def metadata(_request: Any, context: grpc.ServicerContext) -> GetMetadataResponse:
+        """Require authentication and a bounded deadline on capability discovery too."""
+        assert ("dapr-api-token", "synthetic-sidecar-token") in context.invocation_metadata()
+        remaining = context.time_remaining()
+        assert remaining is not None and 0 < remaining <= 5
+        return runtime_metadata
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         server = grpc.server(executor)
@@ -161,6 +176,16 @@ def start_requests(
                         )
                     },
                 ),
+                grpc.method_handlers_generic_handler(
+                    "dapr.proto.runtime.v1.Dapr",
+                    {
+                        "GetMetadata": grpc.unary_unary_rpc_method_handler(
+                            metadata,
+                            request_deserializer=GetMetadataRequest.FromString,
+                            response_serializer=GetMetadataResponse.SerializeToString,
+                        )
+                    },
+                ),
             )
         )
         port = server.add_insecure_port("127.0.0.1:0")
@@ -168,6 +193,9 @@ def start_requests(
         monkeypatch.setattr(settings, "DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
         monkeypatch.setattr(settings, "DAPR_API_TOKEN", "synthetic-sidecar-token")
         monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", "5")
+        monkeypatch.setenv("WF_ACCEPTED_START_SCOPE", "strict-test-scope")
+        monkeypatch.setenv("WF_ACCEPTED_START_HISTORY_RETAINED", "true")
+        monkeypatch.setenv("WF_ACCEPTED_START_WRITERS_CONTROLLED", "true")
         server.start()
         try:
             yield requests
@@ -208,8 +236,110 @@ async def test_versioned_start_sends_stable_execution_identity_through_actual_sd
         "accepted-execution-other-id",
     ]
     assert all(request.name == "workflow" for request in requests)
+    assert all(request.enforceUniqueInstanceId for request in requests)
     assert all(json.loads(request.input.value) == {"accepted": "snapshot"} for request in requests)
     assert all(("dapr-api-token", "synthetic-sidecar-token") in meta for _, meta in start_requests)
+
+
+@pytest.mark.parametrize("runtime", ["1.18.9", "1.18.12", "1.19.2", "1.19.4", "1.19.3-custom", ""])
+async def test_preserved_start_rejects_unverified_runtime_before_creation(
+    start_requests: list[Any], runtime_metadata: GetMetadataResponse, runtime: str
+) -> None:
+    """A local flag cannot establish support on an older, mixed or untested server."""
+    runtime_metadata.runtime_version = runtime
+    with pytest.raises(ConnectionError, match="verified scope"):
+        await WorkflowClient().schedule_new_workflow(
+            ScheduleWorkflowRequest(
+                workflow="workflow",
+                instance_id="saved",
+                execution_id="logical",
+                preserve_existing=True,
+            )
+        )
+    assert not start_requests
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "WF_ACCEPTED_START_SCOPE",
+        "WF_ACCEPTED_START_HISTORY_RETAINED",
+        "WF_ACCEPTED_START_WRITERS_CONTROLLED",
+    ],
+)
+async def test_preserved_start_is_default_off_without_each_safety_assertion(
+    start_requests: list[Any], monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    """Missing retention or writer control must never fall back to ordinary scheduling."""
+    monkeypatch.delenv(setting)
+    with pytest.raises(ConnectionError, match="safety scope"):
+        await WorkflowClient().schedule_new_workflow(
+            ScheduleWorkflowRequest(
+                workflow="workflow",
+                instance_id="saved",
+                execution_id="logical",
+                preserve_existing=True,
+            )
+        )
+    assert not start_requests
+
+
+async def test_preserved_start_rejects_wrong_app_and_mixed_protocol(
+    start_requests: list[Any],
+    runtime_metadata: GetMetadataResponse,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a compatible release must target the attested app and bundled protocol."""
+    request = ScheduleWorkflowRequest(
+        workflow="workflow", instance_id="saved", execution_id="logical", preserve_existing=True
+    )
+    runtime_metadata.id = "different-app"
+    with pytest.raises(ConnectionError, match="verified scope"):
+        await WorkflowClient().schedule_new_workflow(request)
+    runtime_metadata.id = "strict-test-scope"
+    monkeypatch.setattr(transport, "version", lambda _distribution: "1.18.3")
+    with pytest.raises(ConnectionError, match="bundled Dapr"):
+        await WorkflowClient().schedule_new_workflow(request)
+    monkeypatch.setattr(transport, "version", lambda _distribution: "1.19.0")
+    missing_flag = MagicMock()
+    missing_flag.DESCRIPTOR.fields_by_name = {}
+    monkeypatch.setattr(transport, "CreateInstanceRequest", missing_flag)
+    with pytest.raises(ConnectionError, match="bundled Dapr"):
+        await WorkflowClient().schedule_new_workflow(request)
+    assert not start_requests
+
+
+async def test_preserved_start_requires_authenticated_safety_scope(
+    start_requests: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writer-control assertions cannot enable unauthenticated accepted creation."""
+    monkeypatch.setattr(settings, "DAPR_API_TOKEN", "")
+    with pytest.raises(ConnectionError, match="safety scope"):
+        await WorkflowClient().schedule_new_workflow(
+            ScheduleWorkflowRequest(
+                workflow="workflow",
+                instance_id="saved",
+                execution_id="logical",
+                preserve_existing=True,
+            )
+        )
+    assert not start_requests
+
+
+async def test_ordinary_sdk_start_keeps_existing_wire_behavior(
+    start_requests: list[tuple[Any, tuple[tuple[str, str | bytes], ...]]],
+) -> None:
+    """The scoped recovery change does not add strict uniqueness to unrelated new runs."""
+    client = WorkflowClient()
+    try:
+        await client.schedule_new_workflow(
+            ScheduleWorkflowRequest(workflow="workflow", instance_id="ordinary-new-run")
+        )
+    finally:
+        await client.aclose()
+    assert len(start_requests) == 1
+    assert not start_requests[0][0].enforceUniqueInstanceId
+    assert not start_requests[0][0].HasField("executionId")
 
 
 @pytest.mark.parametrize(

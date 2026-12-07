@@ -1,7 +1,8 @@
 """Version-2 Trigger delivery: durable receipts and restart-safe runtime effects.
 
-Starts persist an execution ID for Dapr's atomic same-execution retry across
-active and terminal statuses while runtime history is retained.
+Starts persist a logical accepted identity. Strict runtime uniqueness refuses
+replacement while history is retained; native execution identity may differ.
+ALREADY_EXISTS remains uncertain until accepted-envelope reconciliation.
 Resumes use a distinct channel per logical step and a consumer acknowledgement,
 so replay of an uncertain send cannot satisfy a later same-name wait.
 Opted-in caller-bound public starts share this durable primitive without

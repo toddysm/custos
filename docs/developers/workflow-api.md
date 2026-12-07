@@ -141,17 +141,51 @@ key returns 409, while missing original bindings fail explicitly rather than
 selecting a new default. Legacy entries are not silently migrated. Keyed UUIDv5
 and keyless UUIDv4 run IDs and body-over-header key precedence are preserved.
 
-New durable starts also persist a non-secret `runtime_execution_id` before
-scheduling. Retries send that exact ID through the SDK's generated creation
-request. **Public-start compatibility is blocked by
-[#1071](https://github.com/toddysm/custos/issues/1071):** Dapr 1.18.9 replaces
-that ID in its public handler. Same-ID active retries return `ALREADY_EXISTS`;
-completed retries can replace history and execute work again. The actor-level
-same-execution guard and the Python SDK's deprecated reuse-policy argument do
-not make this public path safe. Do not enable the default-off public-start
-gate for production acceptance, purge retained history, treat all
-`ALREADY_EXISTS` responses as success, or retry uncertain completed starts
-as an operational workaround.
+New durable starts persist a non-secret `runtime_execution_id` before scheduling.
+This is the **logical accepted-start identity**, retained in immutable input,
+not a promise about Dapr's native execution ID. Dapr generates its own native
+identity. The original Dapr 1.18.9 defect remains reproduced under
+[#1071](https://github.com/toddysm/custos/issues/1071): completed retries can
+replace history and produce another activity effect.
+
+Option 1 uses official Dapr **1.19.3** / Durable Task Go **0.15.1** with
+`enforceUniqueInstanceId=true` on public `StartInstance`. The Python dependency is
+now **`dapr[workflow]==1.19.0`**: Workflow is bundled in core. Do not install the
+overlapping `dapr-ext-workflow` distribution. The official generated request
+contains boolean field 10, even though the high-level scheduling method and its
+deprecated reuse-policy argument do not expose it. The adapter uses the SDK's
+existing interceptor hook, not a private actor API or hand-encoded unknown field.
+Protocol provenance is SDK commit
+`1928aa1c0de0d21acf365218f41bf95ea3329698`, generated from Durable Task protocol
+commit `68be09ef7e29a1e60af88cea580815df6e85b50e`.
+
+Strict retries return `ALREADY_EXISTS`, including after completion. This proves
+no replacement, **not successful recovery**. Verified comparison of the complete
+accepted envelope and receipt recovery remains
+[#1073](https://github.com/toddysm/custos/issues/1073); integrated/deployed
+acceptance remains separate. Never acknowledge every `ALREADY_EXISTS`.
+
+All shipped profiles keep recovery disabled. Before every preserved creation,
+the adapter requires a nonempty `WF_ACCEPTED_START_SCOPE` matching the actual
+authenticated sidecar application ID, both
+`WF_ACCEPTED_START_HISTORY_RETAINED=true` and
+`WF_ACCEPTED_START_WRITERS_CONTROLLED=true`, a sidecar API token, bundled client
+1.19.0 with the correct flag descriptor, and actual public metadata reporting
+exact runtime **1.19.3**. Missing assertions, wrong application, older/mixed
+client protocols, missing versions, untested runtime patches and unavailable
+metadata fail closed before `StartInstance`. Discovery and creation preserve
+endpoint/TLS selection, authentication, SDK deadlines and owned-channel cleanup.
+Ordinary non-preserved scheduling remains unchanged.
+
+These settings are **operator assertions, not automatic certification**. Their
+scope must have retained native history for the entire accepted-recovery horizon,
+homogeneous 1.19.3 sidecars/actor hosts during upgrades, and a controlled writer
+that never schedules an accepted instance through an unflagged client, alternate
+API, rerun or purge/recreation path. Restrict sidecar credentials/network access
+accordingly. There is no safe inference from a locally present protobuf field
+or from one upgraded sidecar in a mixed cluster. If these conditions cannot be
+established, leave all three settings at their empty/false defaults. No production
+scope is certified by this change; no history purge or deployment is authorized.
 
 #### Real-runtime public-start compatibility gate
 
@@ -168,13 +202,16 @@ For the original failure, use
 [Dapr 1.18.9](https://github.com/dapr/dapr/releases/tag/v1.18.9);
 `go version -m /path/to/bin/daprd` must identify source
 `7b4c3832127d09af128e1d8f121117a1ffbc502f` and Durable Task Go `v0.12.6`.
-With the service's development dependencies installed, run from the repository root:
+Use the separately preserved baseline revision **`5fcd463`**, not the new
+strict adapter. In an isolated checkout/environment install that revision's
+development dependencies with core `dapr==1.19.0` and the original
+`dapr-ext-workflow==1.18.3`, then run from that checkout's repository root:
 
 ```bash
 CUSTOS_DAPR_TEST_BIN=/path/to/bin \
   python -m pytest -c src/services/workflow-service/pyproject.toml \
   src/services/workflow-service/tests/integration/test_dapr_public_start_runtime.py \
-  -m integration --no-cov -q -s --tb=short
+  -m integration --no-cov -q -s --tb=no
 ```
 
 **Expected on 1.18.9: two failing compatibility assertions**, not a passing
@@ -184,18 +221,40 @@ history counts, execution digests and actual activity counts. It never outputs
 the identity, payload, token, metadata values or exception text. The active
 case retains one effect but rejects retries; the completed case records two
 effects and a different runtime execution. Missing binary opt-in skips the
-probe and provides no compatibility evidence.
+probe and provides no compatibility evidence. The
+[sanitized baseline record](../../src/services/workflow-service/tests/integration/baselines/dapr-1.18.9-public-start.json)
+retains the original source/version, native statuses and activity/history counts.
+The identity-equality assertion is unchanged; it is not removed or relabeled as
+passing Option 1 evidence.
 
 The root defect is in the
 [public StartInstance handler](https://github.com/dapr/durabletask-go/blob/v0.12.6/backend/executor.go#L454),
 which generates a fresh execution ID instead of forwarding the supplied field.
-Source inspection also finds that behavior in the dependencies used by Dapr
-1.18.12 (`v0.12.6`) and 1.19.3 (`v0.15.1`); neither is a selected or verified
-repair. No runtime pin or production workaround is changed here. A supported
-upstream correction must become available and be integrated, then pass this
-probe (set `CUSTOS_DAPR_TEST_VERSION` to the exact candidate version) plus the
-remaining conflict, legacy, lost-acknowledgement/provider-recovery and deployed
-acceptance checks. Local native evidence is not cluster acceptance.
+The same native-identity regeneration exists in 1.19.3 (`v0.15.1`).
+Option 1 deliberately does not claim to fix identity equality.
+
+The distinct [strict public-start probe](../../src/services/workflow-service/tests/integration/test_dapr_strict_start_runtime.py)
+uses checksum-verified official **1.19.3** binaries (source
+`e2d5bfdff0ae1fc04be0ec72a96a195b6564dc70`) and the bundled **1.19.0** client.
+Its only writer and retained in-memory history belong to the isolated fixture;
+it attests no deployed scope. From the current checkout:
+
+```bash
+CUSTOS_DAPR_TEST_BIN=/path/to/verified-1.19.3-bin \
+  python -m pytest -c src/services/workflow-service/pyproject.toml \
+  src/services/workflow-service/tests/integration/test_dapr_strict_start_runtime.py \
+  -m integration --no-cov -q -s --tb=no
+```
+
+Both active and completed cases must pass: one successful initial creation,
+two concurrent native `ALREADY_EXISTS` results, identical before/after native
+execution and history digests, the exact persisted accepted input, and one real
+activity effect. `DAPR_STRICT_START_EVIDENCE` contains only fixed operation/status
+labels, source/version/probe hashes, safe equality flags/digests and counts.
+The persisted fixture envelope uses `RunInput`; it is not a substitute for the
+fresh production-provider/lost-acknowledgement tests assigned to #1073.
+The native hosted job runs the same behavioral gate, without deploying a cluster.
+Local native proof is not mutual-TLS, deployed or receiver acceptance.
 
 Completed receipt replays and terminal metadata recovery remain available for
 older snapshots. A pending older snapshot without a persisted execution ID
@@ -724,6 +783,9 @@ bind against.
 | `APP_API_TOKEN` | With signed verification | — | Secret shared with the local Dapr sidecar, never the public client. |
 | `WF_GATEWAY_NAMESPACE` | With signed verification | — | Exact authenticated Dapr namespace of `api-gateway`. The managed receiver overlay projects the release namespace. |
 | `WF_PUBLIC_EXECUTION_ENABLED` | No | `false` | Strict boolean opt-in for caller-bound durable public starts. Requires matching caller bindings and execution-aware dependencies; disabled enforced starts return 503, not legacy fallback. |
+| `WF_ACCEPTED_START_SCOPE` | No | empty | Exact sidecar app ID for an explicitly verified retained-history/controlled-writer scope. Empty disables preserved starts. Actual authenticated runtime must be exactly 1.19.3 with bundled Python client 1.19.0. Not production-certified by this change. |
+| `WF_ACCEPTED_START_HISTORY_RETAINED` | With scope | `false` | Exact `true` attests no purge while accepted recovery is possible; metadata retention alone does not preserve native history. |
+| `WF_ACCEPTED_START_WRITERS_CONTROLLED` | With scope | `false` | Exact `true` attests homogeneous compatible sidecars and no alternate unflagged writer, rerun or replacing API for accepted instances. |
 | `WF_IDEMPOTENCY_KEY_TTL` | No | `PT24H` | ISO-8601 duration window for `(workspaceId, idempotencyKey)` dedup. Months/years are rejected (the resulting calendar-dependent window is incompatible with the ledger contract). |
 | `WF_CATALOG_ENDPOINT` | Yes (production) | — | Catalog Service endpoint the validator's `CatalogClient` resolves `workflowVersionId` against. |
 | `WF_ARM_ENDPOINT` | Yes (production) | — | Activity Runtime Manager Dapr app-id the outbound ARM adapter resolves `schedule_activity` / `cancel_activity` calls against. When unset, the workflow-service falls back to the in-process `NoopActivityRuntimeClient` so the dev / test path stays sidecar-free. |

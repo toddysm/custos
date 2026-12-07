@@ -70,7 +70,7 @@ jobs:
         run: |
           kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.1.0/standard-install.yaml
           helm repo add dapr https://dapr.github.io/helm-charts/
-          helm upgrade --install dapr dapr/dapr --version 1.18.9 \
+          helm upgrade --install dapr dapr/dapr --version 1.19.3 \
             --namespace dapr-system --create-namespace --set global.mtls.enabled=true \
             --wait --timeout 5m
       - name: Build and load configuration probe

@@ -31,7 +31,9 @@ lowercase string names that surface in audit payloads).
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import grpc
@@ -60,6 +62,7 @@ from dapr.ext.workflow import (
 from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
 from dapr.ext.workflow._durabletask.internal.protos import CreateInstanceRequest
 from dapr.ext.workflow.util import getAddress
+from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
 
 from custos_workflow.runtime._common import (
     GetRunStateRequest,
@@ -450,8 +453,51 @@ class WorkflowRuntime:
 _Response = TypeVar("_Response")
 
 
+def _verify_accepted_start_capability(
+    endpoint: GrpcEndpoint, metadata: list[tuple[str, str]] | None
+) -> None:
+    """Fail closed before creation unless the scoped, retained-history contract holds.
+
+    The three operator assertions are necessary, not automatic certification:
+    the named app must have retained history, no alternate replacing writer or
+    purge path, and homogeneous official 1.19.3 sidecars. No profile enables
+    them by default. Check the actual authenticated target on every attempt;
+    old servers can silently ignore the new protobuf field.
+    """
+    scope = os.environ.get("WF_ACCEPTED_START_SCOPE", "")
+    if (
+        not scope
+        or not metadata
+        or os.environ.get("WF_ACCEPTED_START_HISTORY_RETAINED") != "true"
+        or os.environ.get("WF_ACCEPTED_START_WRITERS_CONTROLLED") != "true"
+    ):
+        raise ConnectionError(
+            "accepted-start recovery requires an explicitly verified safety scope"
+        )
+    field = CreateInstanceRequest.DESCRIPTOR.fields_by_name.get("enforceUniqueInstanceId")
+    if version("dapr") != "1.19.0" or field is None or field.number != 10 or field.type != 8:
+        raise ConnectionError("accepted-start recovery requires the bundled Dapr 1.19.0 protocol")
+    channel = (
+        grpc.secure_channel(endpoint.endpoint, grpc.ssl_channel_credentials())
+        if endpoint.tls
+        else grpc.insecure_channel(endpoint.endpoint)
+    )
+    with channel:
+        authenticated = grpc.intercept_channel(channel, DaprClientTimeoutInterceptor())
+        read: grpc.UnaryUnaryMultiCallable[GetMetadataRequest, GetMetadataResponse] = (
+            authenticated.unary_unary(
+                "/dapr.proto.runtime.v1.Dapr/GetMetadata",
+                request_serializer=GetMetadataRequest.SerializeToString,
+                response_deserializer=GetMetadataResponse.FromString,
+            )
+        )
+        actual = read(GetMetadataRequest(), metadata=tuple(metadata))
+    if actual.runtime_version != "1.19.3" or actual.id != scope:
+        raise ConnectionError("accepted-start recovery target does not match the verified scope")
+
+
 class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
-    """Supply the persisted start identity missing from the pinned SDK's public API."""
+    """Send logical accepted identity and strict uniqueness through public StartInstance."""
 
     def __init__(self, execution_id: str) -> None:
         """Bind this short-lived scheduling channel to one accepted execution."""
@@ -463,10 +509,15 @@ class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
         client_call_details: grpc.ClientCallDetails,
         request: Any,
     ) -> _CallFuture[_Response]:
-        """Set the actual protobuf field, not the SDK's deprecated no-op reuse policy."""
+        """Set official protobuf fields, not the deprecated no-op reuse policy.
+
+        Dapr generates its own native execution ID. The supplied logical ID is
+        also in immutable input; equality with native identity is not promised.
+        """
         if not isinstance(request, CreateInstanceRequest):
             raise TypeError("preserved-start channel only accepts workflow creation")
         request.executionId.value = self.execution_id
+        request.enforceUniqueInstanceId = True
         return continuation(client_call_details, request)
 
 
@@ -490,15 +541,13 @@ class WorkflowClient:
         return self._client
 
     async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
-        """Schedule work, forwarding immutable identity on preserved starts.
+        """Schedule ordinary work unchanged, or a scoped strict-unique accepted start.
 
-        Preserved calls require an execution ID from the immutable accepted
-        snapshot. The interceptor supplies the generated request's execution-ID
-        field; this alone does not establish server compatibility. Dapr 1.18.9's
-        public handler replaces that ID, rejecting active retries and potentially
-        recreating completed work (#1071). Do not infer safety from actor-level
-        deduplication or suppress an ALREADY_EXISTS response.
-        The authenticated scheduling channel is closed even when the RPC fails.
+        Preserved starts require persisted identity, explicit history/writer
+        assertions and the verified runtime/client pair. ALREADY_EXISTS is
+        propagated, not acknowledged: accepted-envelope reconciliation is a
+        separate controller obligation. Authentication, TLS, SDK timeouts and
+        owned-channel cleanup apply to both metadata and creation.
         """
         if request.preserve_existing and (not request.instance_id or not request.execution_id):
             raise ValueError("preserved start requires instance and persisted execution IDs")
@@ -514,6 +563,7 @@ class WorkflowClient:
                     if settings.DAPR_API_TOKEN
                     else None
                 )
+                _verify_accepted_start_capability(endpoint, metadata)
                 client = TaskHubGrpcClient(
                     host_address=endpoint.endpoint,
                     secure_channel=endpoint.tls,

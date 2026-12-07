@@ -86,8 +86,10 @@ WorkflowRef: TypeAlias = Callable[..., Any] | str
 class ScheduleWorkflowRequest:
     """Schedule work; preserved starts require a persisted execution ID and instance ID.
 
-    The execution ID identifies one accepted start across retries, including
-    after completion. It is not a request-local nonce or an authorization token.
+    The logical execution ID identifies one accepted start across retries,
+    including after completion. Dapr's native execution ID may differ. Strict
+    uniqueness prevents replacement but does not acknowledge an existing run.
+    This is not a request-local nonce or an authorization token.
     """
 
     workflow: WorkflowRef

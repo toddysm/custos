@@ -1871,7 +1871,8 @@ def test_runtime_diagnostic_excludes_payloads_and_failure_messages(
     client.close.assert_called_once_with()
     assert result["runtimeStatus"] == "FAILED"
     assert result["failureType"] == expected_type
-    assert result["historyCapability"] == "unsupported-client-api"
+    assert result["historyCapability"] == "available-not-queried"
+    client.get_workflow_history.assert_not_called()
     assert result["failureLocations"]["frames"] == [
         {"file": "worker.py", "line": 123, "function": "run"}
     ]
@@ -2471,8 +2472,12 @@ def test_recovery_exception_chain_has_a_measured_bound() -> None:
 
 @pytest.fixture
 def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    """Reject real installed-SDK starts on a loopback-only server; never create a workflow."""
+    """Attest an isolated capable scope, then reject actual starts without creating work."""
     from dapr.ext.workflow._durabletask.internal import protos as workflow_pb2
+    from dapr.proto.runtime.v1.metadata_pb2 import (
+        GetMetadataRequest,
+        GetMetadataResponse,
+    )
 
     calls: list[str] = []
 
@@ -2481,6 +2486,10 @@ def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         calls.append(request.instanceId)
         context.set_trailing_metadata((("private-token", public.FAILURE_MARKERS[0]),))
         context.abort(grpc.StatusCode.ALREADY_EXISTS, public.FAILURE_MARKERS[1])
+
+    def metadata(_request: Any, _context: grpc.ServicerContext) -> Any:
+        """Allow the new capability gate to reach the deliberately failing real RPC."""
+        return GetMetadataResponse(id="diagnostic-test-scope", runtime_version="1.19.3")
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         server = grpc.server(executor)
@@ -2496,6 +2505,16 @@ def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
                         ),
                     },
                 ),
+                grpc.method_handlers_generic_handler(
+                    "dapr.proto.runtime.v1.Dapr",
+                    {
+                        "GetMetadata": grpc.unary_unary_rpc_method_handler(
+                            metadata,
+                            request_deserializer=GetMetadataRequest.FromString,
+                            response_serializer=GetMetadataResponse.SerializeToString,
+                        ),
+                    },
+                ),
             )
         )
         port = server.add_insecure_port("127.0.0.1:0")
@@ -2503,6 +2522,9 @@ def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         monkeypatch.setenv("DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
         monkeypatch.setenv("DAPR_API_TOKEN", public.FAILURE_MARKERS[0])
         monkeypatch.setenv("DAPR_API_TIMEOUT_SECONDS", "5")
+        monkeypatch.setenv("WF_ACCEPTED_START_SCOPE", "diagnostic-test-scope")
+        monkeypatch.setenv("WF_ACCEPTED_START_HISTORY_RETAINED", "true")
+        monkeypatch.setenv("WF_ACCEPTED_START_WRITERS_CONTROLLED", "true")
         server.start()
         try:
             yield calls
