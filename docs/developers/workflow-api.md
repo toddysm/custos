@@ -143,10 +143,59 @@ and keyless UUIDv4 run IDs and body-over-header key precedence are preserved.
 
 New durable starts also persist a non-secret `runtime_execution_id` before
 scheduling. Retries send that exact ID through the SDK's generated creation
-request, so Dapr >=1.18.6 atomically retains an existing active or terminal
-execution while its runtime history is retained. The Python SDK's deprecated
-reuse-policy argument does not provide this protection. Do not purge Dapr
-history while an uncertain start can still be retried.
+request. **Public-start compatibility is blocked by
+[#1071](https://github.com/toddysm/custos/issues/1071):** Dapr 1.18.9 replaces
+that ID in its public handler. Same-ID active retries return `ALREADY_EXISTS`;
+completed retries can replace history and execute work again. The actor-level
+same-execution guard and the Python SDK's deprecated reuse-policy argument do
+not make this public path safe. Do not enable the default-off public-start
+gate for production acceptance, purge retained history, treat all
+`ALREADY_EXISTS` responses as success, or retry uncertain completed starts
+as an operational workaround.
+
+#### Real-runtime public-start compatibility gate
+
+The [native integration probe](../../src/services/workflow-service/tests/integration/test_dapr_public_start_runtime.py)
+starts only its own loopback Dapr sidecar, Placement and Scheduler processes,
+using disposable in-memory actor state and a real workflow worker. Scheduling
+uses fresh production adapters; history comes from the real public runtime
+interface. A spy records only outgoing request equality flags, not a substitute
+server. Activity effects distinguish workflow replay from duplicate execution.
+
+Provide `daprd`, `placement` and `scheduler` from the same release in a dedicated
+directory, verifying each release archive against its published SHA-256 checksum.
+For the original failure, use
+[Dapr 1.18.9](https://github.com/dapr/dapr/releases/tag/v1.18.9);
+`go version -m /path/to/bin/daprd` must identify source
+`7b4c3832127d09af128e1d8f121117a1ffbc502f` and Durable Task Go `v0.12.6`.
+With the service's development dependencies installed, run from the repository root:
+
+```bash
+CUSTOS_DAPR_TEST_BIN=/path/to/bin \
+  python -m pytest -c src/services/workflow-service/pyproject.toml \
+  src/services/workflow-service/tests/integration/test_dapr_public_start_runtime.py \
+  -m integration --no-cov -q -s --tb=short
+```
+
+**Expected on 1.18.9: two failing compatibility assertions**, not a passing
+delivery gate. `DAPR_PUBLIC_START_EVIDENCE` records fixed operation/status labels,
+runtime/SDK versions, probe source digest, identity/input equality flags,
+history counts, execution digests and actual activity counts. It never outputs
+the identity, payload, token, metadata values or exception text. The active
+case retains one effect but rejects retries; the completed case records two
+effects and a different runtime execution. Missing binary opt-in skips the
+probe and provides no compatibility evidence.
+
+The root defect is in the
+[public StartInstance handler](https://github.com/dapr/durabletask-go/blob/v0.12.6/backend/executor.go#L454),
+which generates a fresh execution ID instead of forwarding the supplied field.
+Source inspection also finds that behavior in the dependencies used by Dapr
+1.18.12 (`v0.12.6`) and 1.19.3 (`v0.15.1`); neither is a selected or verified
+repair. No runtime pin or production workaround is changed here. A supported
+upstream correction must become available and be integrated, then pass this
+probe (set `CUSTOS_DAPR_TEST_VERSION` to the exact candidate version) plus the
+remaining conflict, legacy, lost-acknowledgement/provider-recovery and deployed
+acceptance checks. Local native evidence is not cluster acceptance.
 
 Completed receipt replays and terminal metadata recovery remain available for
 older snapshots. A pending older snapshot without a persisted execution ID

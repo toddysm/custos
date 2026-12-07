@@ -512,9 +512,12 @@ pending snapshot; bounded retention cleanup can erase expired orphan payloads
 without deleting identity/fencing metadata or rematching a new target.
 
 Starts use the original deterministic run ID and a separately persisted runtime
-execution ID. Dapr >=1.18.6 atomically deduplicates retries of that execution,
-including completed instances, while its history is retained; the Python SDK's
-deprecated reuse-policy argument is not sufficient. Pending legacy snapshots
+execution ID. This is necessary but does not establish public-runtime
+deduplication: the pinned Dapr 1.18.9 public scheduling handler replaces the
+execution ID. Active retries fail and completed retries can execute work again.
+See the [public-start compatibility blocker and real-runtime gate](workflow-api.md#real-runtime-public-start-compatibility-gate);
+do not certify durable receiver retry safety from SDK or actor-level tests.
+The Python SDK's deprecated reuse-policy argument is not sufficient. Pending legacy snapshots
 without that execution ID fail explicitly with `replay_unsafe` rather than
 rescheduling under a new execution. Resumes use protocol-2
 channels bound to workspace, run, step and event name, plus durable consumer

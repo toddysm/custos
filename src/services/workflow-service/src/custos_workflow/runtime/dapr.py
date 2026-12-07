@@ -490,12 +490,14 @@ class WorkflowClient:
         return self._client
 
     async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
-        """Schedule work, using Dapr's atomic same-execution retry for preserved starts.
+        """Schedule work, forwarding immutable identity on preserved starts.
 
         Preserved calls require an execution ID from the immutable accepted
-        snapshot. Dapr >=1.18.6 retains that execution on both active and terminal
-        retries while its history is retained. The pinned SDK drops reuse policy,
-        so its supported interceptor hook supplies the missing protobuf field.
+        snapshot. The interceptor supplies the generated request's execution-ID
+        field; this alone does not establish server compatibility. Dapr 1.18.9's
+        public handler replaces that ID, rejecting active retries and potentially
+        recreating completed work (#1071). Do not infer safety from actor-level
+        deduplication or suppress an ALREADY_EXISTS response.
         The authenticated scheduling channel is closed even when the RPC fails.
         """
         if request.preserve_existing and (not request.instance_id or not request.execution_id):
