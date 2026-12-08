@@ -60,6 +60,18 @@ def test_configmap_has_documented_defaults(
 
 
 @pytest.mark.parametrize("profile", ALL_PROFILES)
+def test_accepted_start_recovery_is_default_off(
+    rendered: dict[str, list[dict[str, Any]]], profile: str
+) -> None:
+    """A runtime upgrade must not implicitly attest retention or exclusive writers."""
+    cm = _find(rendered[profile], "ConfigMap", "custos-workflow-service")
+    assert cm is not None
+    assert cm["data"]["WF_ACCEPTED_START_SCOPE"] == ""
+    assert cm["data"]["WF_ACCEPTED_START_HISTORY_RETAINED"] == "false"
+    assert cm["data"]["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "false"
+
+
+@pytest.mark.parametrize("profile", ALL_PROFILES)
 def test_deployment_envfrom_includes_configmap(
     rendered: dict[str, list[dict[str, Any]]], profile: str
 ) -> None:

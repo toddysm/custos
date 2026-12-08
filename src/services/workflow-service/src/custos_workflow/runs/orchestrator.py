@@ -178,6 +178,10 @@ class RunInput:
             string when not supplied.
         delivery_protocol: Persisted execution contract. Version 1 preserves
             legacy behavior; version 2 drives scoped durable waits.
+        runtime_execution_id: Non-secret logical accepted-start identity,
+            persisted once and never regenerated during recovery. It remains in
+            accepted runtime input; Dapr may assign a different native execution
+            ID. Absent on older snapshots without retry protection.
     """
 
     workspace_id: str
@@ -187,6 +191,7 @@ class RunInput:
     idempotency_key: str = ""
     delivery_protocol: int = 1
     execution_identity: ExecutionIdentity | None = None
+    runtime_execution_id: str | None = None
 
     def __post_init__(self) -> None:
         """Never reinterpret an unknown persisted delivery protocol during runtime replay."""
@@ -199,6 +204,12 @@ class RunInput:
             and self.execution_identity.workspace_id != self.workspace_id
         ):
             raise ValueError("execution identity belongs to another workspace")
+        if self.runtime_execution_id is not None and (
+            not isinstance(self.runtime_execution_id, str)
+            or not self.runtime_execution_id.strip()
+            or len(self.runtime_execution_id) > 64
+        ):
+            raise ValueError("invalid persisted runtime execution ID")
 
     def to_dict(self) -> dict[str, Any]:
         """Render to a JSON-serializable dict for the Dapr boundary."""
@@ -214,6 +225,8 @@ class RunInput:
             result["delivery_protocol"] = self.delivery_protocol
         if self.execution_identity is not None:
             result["execution_identity"] = self.execution_identity.to_dict()
+        if self.runtime_execution_id is not None:
+            result["runtime_execution_id"] = self.runtime_execution_id
         return result
 
     def model_dump(self, *, mode: str = "json") -> dict[str, Any]:
@@ -242,6 +255,7 @@ class RunInput:
                 if payload.get("execution_identity") is not None
                 else None
             ),
+            runtime_execution_id=payload.get("runtime_execution_id"),
         )
 
 

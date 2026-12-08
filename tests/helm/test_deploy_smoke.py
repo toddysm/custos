@@ -9,12 +9,15 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import grpc
 import pytest
 import yaml
 
@@ -32,6 +35,22 @@ HELPER = "localhost:5001/smoke-hook-helper@sha256:" + "c" * 64
 def smoke_cli_import_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give runpy-loaded scripts the sibling imports supplied by normal CLI execution."""
     monkeypatch.syspath_prepend(str(ROOT / "tests/helm/smoke"))
+
+
+@pytest.fixture
+def recovery_failure() -> dict[str, Any]:
+    """Use native chained failures carrying private values to exercise metadata-only projection."""
+    try:
+        try:
+            raise OSError("synthetic-credential-Error")
+        except OSError as cause:
+            raise ValueError("synthetic-payload-Exception") from cause
+    except ValueError as error:
+        record: dict[str, Any] = public.recovery_probe_failure(
+            error, TAG, "00000000-0000-5000-8000-000000000000"
+        )
+    record["commandExitCode"] = 1
+    return record
 
 
 def managed_render(*, public_execution: bool = False) -> list[dict[str, Any]]:
@@ -963,6 +982,87 @@ def test_public_preparation_preserves_dsn_and_separates_credentials(
     ]
 
 
+def test_public_fixture_enables_only_its_matching_disposable_safety_scope() -> None:
+    """The owned overlay renders the actual app ID and both attestations, not profile defaults."""
+    documents = managed_render(public_execution=True)
+    deployment = next(
+        row
+        for row in documents
+        if row["kind"] == "Deployment"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    data = next(
+        row["data"]
+        for row in documents
+        if row["kind"] == "ConfigMap"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    assert (
+        data["WF_ACCEPTED_START_SCOPE"]
+        == deployment["spec"]["template"]["metadata"]["annotations"]["dapr.io/app-id"]
+    )
+    assert data["WF_ACCEPTED_START_HISTORY_RETAINED"] == "true"
+    assert data["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "true"
+    unconfigured = next(
+        row["data"]
+        for row in managed_render()
+        if row["kind"] == "ConfigMap"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    assert unconfigured["WF_ACCEPTED_START_SCOPE"] == ""
+    assert unconfigured["WF_ACCEPTED_START_HISTORY_RETAINED"] == "false"
+    assert unconfigured["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("deploymentId", "production"),
+        ("enabled", False),
+        ("executionBindingsBundle", "external-bundle"),
+    ],
+)
+def test_public_fixture_refuses_non_owned_safety_assertions(
+    key: str, value: Any
+) -> None:
+    """A general receiver configuration is not permission to attest history or writers."""
+    config = smoke.settings(TAG, "custos-system", ["10.96.0.1"], SIDECAR, HELPER)
+    config["global"]["receiverRuntime"][key] = value
+    with pytest.raises(ValueError, match="owned inline overlay"):
+        public.configure_public_execution(config)
+    assert "workflow-service" not in config
+
+
+@pytest.mark.parametrize("status", ["ALREADY_EXISTS", "UNAVAILABLE", "OK"])
+def test_strict_retry_requires_native_already_exists(status: str) -> None:
+    """Only native duplicate refusal is expected; transport failures and successful replacement fail."""
+
+    class NativeError(grpc.RpcError):
+        """Supply a native status without retaining error text."""
+
+        def code(self) -> grpc.StatusCode:
+            """Expose the actual rejection category used by the probe."""
+            return getattr(grpc.StatusCode, status)
+
+    async def retry() -> str:
+        """Model one wire result, not a workflow deduplication implementation."""
+        if status != "OK":
+            raise NativeError()
+        return "existing-instance"
+
+    pending = public.strict_start_retry(
+        "active-retry", "waiting", "existing-instance", retry()
+    )
+    if status == "ALREADY_EXISTS":
+        asyncio.run(pending)
+    elif status == "UNAVAILABLE":
+        with pytest.raises(NativeError):
+            asyncio.run(pending)
+    else:
+        with pytest.raises(RuntimeError, match="unexpectedly scheduled"):
+            asyncio.run(pending)
+
+
 @pytest.mark.parametrize("run_id", [None, "cancelled-root"])
 def test_public_workflow_client_inherits_only_public_policy_identity(
     monkeypatch: pytest.MonkeyPatch,
@@ -1249,6 +1349,7 @@ def test_terminal_candidate_logs_only_identity_and_status(
     "phase",
     [
         "runtime-wait",
+        "runtime-start-recovery",
         "private-cancellation",
         "runtime-state",
         "public-readback",
@@ -1256,7 +1357,10 @@ def test_terminal_candidate_logs_only_identity_and_status(
     ],
 )
 def test_later_proof_failure_retains_nonterminal_candidate(
-    phase: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    phase: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    recovery_failure: dict[str, Any],
 ) -> None:
     """Every later proof failure retains candidate metadata, never terminal or success fabrication."""
     monkeypatch.setenv("NS", "custos-system")
@@ -1271,7 +1375,11 @@ def test_later_proof_failure_retains_nonterminal_candidate(
         "publicReadbackVerified": True,
         "fullReceiverCertification": False,
     }
-    error = ValueError("private-proof-detail")
+    error = (
+        public.RecoveryProbeFailure(recovery_failure)
+        if phase == "runtime-start-recovery"
+        else ValueError("private-proof-detail")
+    )
     monkeypatch.setitem(
         public.run.__globals__,
         "rendered",
@@ -1300,6 +1408,11 @@ def test_later_proof_failure_retains_nonterminal_candidate(
         return {
             "privateCancellationVerified": True,
             "runtimeTerminationVerified": True,
+            "lostStartAckRecoveryVerified": True,
+            "activeConcurrentRetryVerified": True,
+            "terminalConcurrentRetryVerified": True,
+            "freshProductionProvidersVerified": True,
+            "acceptedInputUnchanged": True,
             "acceptedInputHash": ("b" if phase == "snapshot-change" else "a") * 64,
         }
 
@@ -1317,7 +1430,7 @@ def test_later_proof_failure_retains_nonterminal_candidate(
         ),
     )
     output = tmp_path / "evidence.json"
-    with pytest.raises(ValueError) as raised:
+    with pytest.raises(type(error)) as raised:
         public.run(output, tmp_path / "values.yaml")
     if phase == "snapshot-change":
         assert "changed the accepted wait snapshot" in str(raised.value)
@@ -1337,6 +1450,99 @@ def test_later_proof_failure_retains_nonterminal_candidate(
     assert report["terminalRuns"] == []
     assert not output.exists()
     assert "private-proof-detail" not in json.dumps(report)
+    if phase == "runtime-start-recovery":
+        assert report["recoveryProbeFailure"] == recovery_failure
+        assert report["recoverySidecarDiagnostics"]["status"] == "unavailable"
+        assert report["recoverySidecarDiagnostics"]["reason"] == "missing-operation"
+        assert all(
+            marker not in json.dumps(report) for marker in public.FAILURE_MARKERS
+        )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        None,
+        "lostStartAckRecoveryVerified",
+        "activeConcurrentRetryVerified",
+        "terminalConcurrentRetryVerified",
+        "freshProductionProvidersVerified",
+        "acceptedInputUnchanged",
+    ],
+)
+def test_runtime_recovery_evidence_requires_all_actual_effects(
+    missing: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A successful Job cannot certify recovery with an incomplete runtime-effects report."""
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    monkeypatch.setenv("IMAGE_PREFIX", "localhost:5001/custos")
+    run_id = "00000000-0000-5000-8000-000000000000"
+    initial = {
+        "sha": TAG,
+        "runId": "completed-pure-workflow",
+        "cancellationRunId": run_id,
+        "publicWorkflowCompleted": True,
+        "publicReadbackVerified": True,
+        "fullReceiverCertification": False,
+    }
+    recovery = {
+        "lostStartAckRecoveryVerified": True,
+        "activeConcurrentRetryVerified": True,
+        "terminalConcurrentRetryVerified": True,
+        "freshProductionProvidersVerified": True,
+        "acceptedInputUnchanged": True,
+    }
+    if missing is not None:
+        recovery.pop(missing)
+    monkeypatch.setitem(
+        public.run.__globals__,
+        "rendered",
+        lambda _: [{"kind": "Pod", "metadata": {"name": "custos-smoke-test"}}],
+    )
+    monkeypatch.setitem(
+        public.run.__globals__, "client_job", lambda *args, **kwargs: kwargs
+    )
+    monkeypatch.setitem(public.run.__globals__, "wait_job", lambda _: None)
+    monkeypatch.setitem(
+        public.run.__globals__,
+        "collect_failure_diagnostics",
+        lambda *args, **kwargs: None,
+    )
+
+    def probe(service: str, phase: str, candidate: str, sha: str) -> dict[str, Any]:
+        """Expose independently selected effects, never replace incomplete recovery with readiness."""
+        assert candidate == run_id and sha == TAG
+        if phase == "runtime-start-recovery":
+            return recovery
+        return {
+            "liveWaitVerified": True,
+            "privateCancellationVerified": True,
+            "runtimeTerminationVerified": True,
+            "acceptedInputHash": "a" * 64,
+        }
+
+    def command(args: list[str]) -> str:
+        """Return the matching public lifecycle or terminal readback, not a recovery assertion."""
+        report = (
+            {"sha": TAG, "runId": run_id, "publicCancellationReadback": True}
+            if args[-1].endswith("-readback")
+            else initial
+        )
+        return public.REPORT_PREFIX + json.dumps(report)
+
+    monkeypatch.setitem(public.run.__globals__, "service_probe", probe)
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    output = tmp_path / "evidence.json"
+    if missing is not None:
+        with pytest.raises(ValueError, match="recovery proof is incomplete"):
+            public.run(output, tmp_path / "values.yaml")
+        assert not output.exists()
+    else:
+        public.run(output, tmp_path / "values.yaml")
+        report = json.loads(output.read_text())
+        assert report["startRecovery"] == recovery
+        assert report["fullReceiverCertification"] is False
 
 
 @pytest.mark.parametrize("ttl_seconds", [300, 299])
@@ -1508,6 +1714,7 @@ def test_controlled_probe_timeout_collects_evidence_and_preserves_original_error
         phase="controlled-wait-failure",
         job_name=public.RESOURCE + "-failure",
         filename="controlled-failure-diagnostics.json",
+        probe_failure=None,
     )
     assert not output.exists()
 
@@ -1745,7 +1952,8 @@ def test_runtime_diagnostic_excludes_payloads_and_failure_messages(
     client.close.assert_called_once_with()
     assert result["runtimeStatus"] == "FAILED"
     assert result["failureType"] == expected_type
-    assert result["historyCapability"] == "unsupported-client-api"
+    assert result["historyCapability"] == "available-not-queried"
+    client.get_workflow_history.assert_not_called()
     assert result["failureLocations"]["frames"] == [
         {"file": "worker.py", "line": 123, "function": "run"}
     ]
@@ -2200,6 +2408,504 @@ def test_private_proof_executes_only_in_an_actual_ready_tested_container(
         == "root"
     )
     assert len(executed) == 1
+
+
+@pytest.mark.parametrize("failure", ["known", "unknown-type", "missing-grpc"])
+def test_recovery_cli_failure_stays_nonzero_without_private_traceback(
+    failure: str,
+) -> None:
+    """A failing child retains native metadata even when the exception hook cannot import gRPC."""
+    program = f"""
+import runpy, sys
+namespace = runpy.run_path({str(ROOT / "tests/helm/smoke/public_workflow.py")!r})
+async def fail_probe(*args):
+    private_local = "synthetic-credential-Error"
+    if {failure == "missing-grpc"!r}:
+        sys.modules["grpc"] = None
+        import grpc
+    try:
+        raise OSError(private_local)
+    except OSError as cause:
+        kind = type("synthetic-payload-Exception", (ValueError,), {{}}) if {failure == "unknown-type"!r} else ValueError
+        raise kind("synthetic-payload-Exception") from cause
+main = namespace["main"]
+main.__globals__["runtime_start_recovery"] = fail_probe
+sys.argv = ["probe", "runtime-start-recovery", "--run-id", "root", "--sha", {TAG!r}]
+main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    records = [
+        json.loads(line.removeprefix(public.PROBE_FAILURE_PREFIX))
+        for line in result.stdout.splitlines()
+        if line.startswith(public.PROBE_FAILURE_PREFIX)
+    ]
+    assert len(records) == 1
+    record = public.validate_recovery_probe_failure(records[0], TAG, "root")
+    assert [row["errorType"] for row in record["exceptions"]] == (
+        ["ModuleNotFoundError"]
+        if failure == "missing-grpc"
+        else ["unrecognized" if failure == "unknown-type" else "ValueError", "OSError"]
+    )
+    assert all(row["grpcStatus"] is None for row in record["exceptions"])
+    assert 0 < max(len(row["frames"]) for row in record["exceptions"]) <= 5
+    assert "Traceback" not in result.stderr
+    assert "Error in sys.excepthook" not in result.stderr
+    assert all(
+        marker not in result.stdout + result.stderr for marker in public.FAILURE_MARKERS
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", ["valid", "missing", "stale", "malformed", "zero-exit"]
+)
+def test_recovery_exec_failure_cannot_promote_output_to_success(
+    mode: str,
+    recovery_failure: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retain only correlated closed-schema metadata; failed or invalid exec output always raises."""
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("IMAGE_PREFIX", "localhost:5001/custos")
+    run_id = recovery_failure["runId"]
+    record = {
+        **recovery_failure,
+        "message": "synthetic-payload-Exception",
+        "stdout": "synthetic-credential-Error",
+    }
+    if mode == "stale":
+        record["sha"] = "b" * 40
+    output = (
+        ""
+        if mode == "missing"
+        else public.PROBE_FAILURE_PREFIX
+        + ("not-json" if mode == "malformed" else json.dumps(record))
+    )
+    pod = {
+        "metadata": {"name": "actual-workflow"},
+        "spec": {
+            "containers": [
+                {
+                    "name": "workflow-service",
+                    "image": "localhost:5001/custos/workflow-service:" + TAG,
+                }
+            ]
+        },
+        "status": {"containerStatuses": [{"name": "workflow-service", "ready": True}]},
+    }
+
+    def command(args: list[str]) -> str:
+        """Resolve the actual-image pod while requiring the recovery exec's separate checked boundary."""
+        assert "exec" not in args
+        return json.dumps(
+            {"items": [pod]}
+            if "pods" in args
+            else {"spec": {"selector": {"matchLabels": {"app": "workflow"}}}}
+        )
+
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args,
+            0 if mode == "zero-exit" else 1,
+            output,
+            "synthetic-credential-Error",
+        ),
+    )
+    with pytest.raises(public.RecoveryProbeFailure) as raised:
+        public.service_probe("workflow-service", "runtime-start-recovery", run_id, TAG)
+    diagnostic = raised.value.diagnostic
+    assert diagnostic["category"] == (
+        "exec-exit"
+        if mode == "missing"
+        else "invalid-record"
+        if mode in {"stale", "malformed"}
+        else "probe-exception"
+    )
+    assert diagnostic["commandExitCode"] == (0 if mode == "zero-exit" else 1)
+    assert diagnostic["sha"] == TAG and diagnostic["runId"] == run_id
+    assert all(
+        marker not in str(raised.value) + json.dumps(diagnostic)
+        for marker in public.FAILURE_MARKERS
+    )
+
+
+def test_recovery_exception_chain_has_a_measured_bound() -> None:
+    """Pathological cause chains cannot grow the uploaded diagnostic beyond five typed records."""
+    error: BaseException = RuntimeError("private")
+    for _ in range(8):
+        wrapper = ValueError("private")
+        wrapper.__cause__ = error
+        error = wrapper
+    record = public.recovery_probe_failure(error, TAG, "root")
+    assert len(record["exceptions"]) == 5
+    assert record["chainTruncated"] is True
+    assert "private" not in json.dumps(record)
+
+
+@pytest.fixture
+def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Attest an isolated capable scope, then reject actual starts without creating work."""
+    from dapr.ext.workflow._durabletask.internal import protos as workflow_pb2
+    from dapr.proto.runtime.v1.metadata_pb2 import (
+        GetMetadataRequest,
+        GetMetadataResponse,
+    )
+
+    calls: list[str] = []
+
+    def reject(request: Any, context: grpc.ServicerContext) -> None:
+        """Return a native status with synthetic private details and metadata that must be omitted."""
+        calls.append(request.instanceId)
+        context.set_trailing_metadata((("private-token", public.FAILURE_MARKERS[0]),))
+        context.abort(grpc.StatusCode.ALREADY_EXISTS, public.FAILURE_MARKERS[1])
+
+    def metadata(_request: Any, _context: grpc.ServicerContext) -> Any:
+        """Allow the new capability gate to reach the deliberately failing real RPC."""
+        return GetMetadataResponse(id="diagnostic-test-scope", runtime_version="1.19.3")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        server = grpc.server(executor)
+        server.add_generic_rpc_handlers(
+            (
+                grpc.method_handlers_generic_handler(
+                    "TaskHubSidecarService",
+                    {
+                        "StartInstance": grpc.unary_unary_rpc_method_handler(
+                            reject,
+                            request_deserializer=workflow_pb2.CreateInstanceRequest.FromString,
+                            response_serializer=workflow_pb2.CreateInstanceResponse.SerializeToString,
+                        ),
+                    },
+                ),
+                grpc.method_handlers_generic_handler(
+                    "dapr.proto.runtime.v1.Dapr",
+                    {
+                        "GetMetadata": grpc.unary_unary_rpc_method_handler(
+                            metadata,
+                            request_deserializer=GetMetadataRequest.FromString,
+                            response_serializer=GetMetadataResponse.SerializeToString,
+                        ),
+                    },
+                ),
+            )
+        )
+        port = server.add_insecure_port("127.0.0.1:0")
+        assert port
+        monkeypatch.setenv("DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
+        monkeypatch.setenv("DAPR_API_TOKEN", public.FAILURE_MARKERS[0])
+        monkeypatch.setenv("DAPR_API_TIMEOUT_SECONDS", "5")
+        monkeypatch.setenv("WF_ACCEPTED_START_SCOPE", "diagnostic-test-scope")
+        monkeypatch.setenv("WF_ACCEPTED_START_HISTORY_RETAINED", "true")
+        monkeypatch.setenv("WF_ACCEPTED_START_WRITERS_CONTROLLED", "true")
+        server.start()
+        try:
+            yield calls
+        finally:
+            server.stop(0).wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("operation", "role"), [("active-retry", "waiting"), ("terminal-retry", "recovery")]
+)
+def test_native_rpc_failure_survives_cli_exec_and_artifact_pipeline(
+    operation: str,
+    role: str,
+    failing_start_rpc: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Actual SDK/gRPC failure keeps status, operation and application origin through artifact upload input."""
+    run_id = "00000000-0000-5000-8000-000000000000"
+    program = f"""
+import asyncio, json, runpy, sys
+from custos_workflow.runs.ids import derive_run_id
+from custos_workflow.runtime.dapr import WorkflowClient
+from custos_workflow.runtime._common import ScheduleWorkflowRequest
+namespace = runpy.run_path({str(ROOT / "tests/helm/smoke/public_workflow.py")!r})
+async def fail_probe(run_id, sha):
+    target = run_id if {role!r} == "waiting" else str(derive_run_id(namespace["WORKSPACE"], "public-recovery-proof-" + sha))
+    client = WorkflowClient()
+    try:
+        await namespace["recovery_call"]({operation!r}, {role!r}, target,
+            client.schedule_new_workflow(ScheduleWorkflowRequest(
+                workflow="workflow", instance_id=target,
+                input={{"private": {public.FAILURE_MARKERS[0]!r}}},
+                preserve_existing=True,
+                execution_id="00000000-0000-4000-8000-000000000000")))
+    finally:
+        await client.aclose()
+main = namespace["main"]
+main.__globals__["runtime_start_recovery"] = fail_probe
+sys.argv = ["probe", "runtime-start-recovery", "--run-id", {run_id!r}, "--sha", {TAG!r}]
+main()
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert child.returncode == 1
+    records = [
+        json.loads(line.removeprefix(public.PROBE_FAILURE_PREFIX))
+        for line in child.stdout.splitlines()
+        if line.startswith(public.PROBE_FAILURE_PREFIX)
+    ]
+    assert len(records) == 1
+    native = records[0]
+    rpc = next(row for row in native["exceptions"] if row["grpcStatus"] is not None)
+    assert rpc["grpcStatus"] == "ALREADY_EXISTS"
+    assert rpc["errorType"] == "_InactiveRpcError"
+    assert rpc["framesTruncated"] is True
+    assert any(
+        frame["file"] == "dapr.py" and frame["function"] == "_call"
+        for frame in rpc["frames"]
+    )
+    assert any(frame["file"] == "public_workflow.py" for frame in rpc["frames"])
+    assert len(rpc["frames"]) <= 5
+    context = native["operation"]
+    assert context["name"] == operation and context["instanceRole"] == role
+    assert failing_start_rpc == [context["instanceId"]]
+    assert (context["instanceId"] == run_id) == (role == "waiting")
+    assert not any(
+        marker in child.stdout + child.stderr for marker in public.FAILURE_MARKERS
+    )
+    pod_name = "custos-workflow-service-abc-def"
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("IMAGE_PREFIX", "localhost:5001/custos")
+    pod = {
+        "metadata": {"name": pod_name},
+        "spec": {
+            "containers": [
+                {
+                    "name": "workflow-service",
+                    "image": f"localhost:5001/custos/workflow-service:{TAG}",
+                }
+            ]
+        },
+        "status": {"containerStatuses": [{"name": "workflow-service", "ready": True}]},
+    }
+    prefix: str = public.REPORT_PREFIX
+
+    def command(args: list[str], *, errors: str = "strict") -> str:
+        """Select the tested pod and supply correlated sidecar evidence without a real cluster."""
+        if "get" in args:
+            return json.dumps(
+                {"items": [pod]}
+                if "pods" in args
+                else {"spec": {"selector": {"matchLabels": {"app": "workflow"}}}}
+            )
+        if "logs" in args and pod_name in args:
+            assert errors == "replace"
+            assert not any(arg.startswith("--tail") for arg in args)
+            assert "--limit-bytes=65536" in args
+            assert "--since-time=" + context["startedAt"] in args
+            return (
+                f"{context['failedAt'].replace('+00:00', 'Z')}"
+                f' msg="instance {context["instanceId"]} rpc error: code = AlreadyExists desc = {public.FAILURE_MARKERS[0]}"'
+            )
+        if "exec" in args:
+            return prefix + json.dumps(
+                {"sha": TAG, "runId": run_id, "runtimeStatus": "RUNNING"}
+            )
+        return ""
+
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    with monkeypatch.context() as exec_patch:
+        exec_patch.setattr(subprocess, "run", lambda *args, **kwargs: child)
+        with pytest.raises(public.RecoveryProbeFailure) as raised:
+            public.service_probe(
+                "workflow-service", "runtime-start-recovery", run_id, TAG
+            )
+    public.collect_failure_diagnostics(
+        tmp_path / "evidence.json",
+        TAG,
+        run_id=run_id,
+        phase="runtime-start-recovery",
+        probe_failure=raised.value.diagnostic,
+    )
+    report = json.loads((tmp_path / "public-workflow-diagnostics.json").read_text())
+    assert report["recoveryProbeFailure"]["operation"] == context
+    assert report["recoveryProbeFailure"]["exceptions"] == native["exceptions"]
+    assert report["recoveryProbeFailure"]["commandExitCode"] == 1
+    assert report["recoveryProbeFailure"]["podName"] == pod_name
+    server = report["recoverySidecarDiagnostics"]
+    assert server["status"] == "captured"
+    assert server["records"] == [
+        {"timestamp": context["failedAt"], "grpcStatus": "ALREADY_EXISTS"}
+    ]
+    assert server["operation"] == context and server["sha"] == TAG
+    assert report["diagnosticOnly"] is True and report["lifecycleProofFailed"] is True
+    assert not (tmp_path / "evidence.json").exists()
+    assert not any(
+        marker in json.dumps(report) + capsys.readouterr().out
+        for marker in public.FAILURE_MARKERS
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["wrong-instance", "old", "bad-time", "unknown-status", "no-status", "bounded"],
+)
+def test_recovery_sidecar_rejects_uncorrelated_or_private_text(mode: str) -> None:
+    """A nearby status or arbitrary message is not attributable; matched output stays within five enums."""
+    run_id = "00000000-0000-5000-8000-000000000000"
+    context = {
+        "name": "initial-state-read",
+        "instanceRole": "waiting",
+        "instanceId": run_id,
+        "startedAt": "2026-12-03T03:00:00.000000+00:00",
+        "failedAt": "2026-12-03T03:00:01.000000+00:00",
+    }
+    timestamp = "2026-12-03T03:00:00.500000Z"
+    target = run_id
+    code = "Unavailable"
+    if mode == "wrong-instance":
+        target = "10000000-0000-5000-8000-000000000000"
+    elif mode == "old":
+        timestamp = "2026-12-03T02:59:59Z"
+    elif mode == "bad-time":
+        timestamp = "2026-13-03T03:00:00Z"
+    elif mode == "unknown-status":
+        code = public.FAILURE_MARKERS[1]
+    logs = (
+        f"{timestamp} instance={target} rpc error: code = {code} desc = {public.FAILURE_MARKERS[0]}\n"
+    ) * 9
+    if mode == "no-status":
+        logs = f"{timestamp} instance={target} processing workflow\n"
+    result = public.recovery_sidecar_records(logs, context)
+    assert result["status"] == ("captured" if mode == "bounded" else "uncorrelated")
+    assert len(result["records"]) == (5 if mode == "bounded" else 0)
+    if mode in {"no-status", "unknown-status"}:
+        assert result["reason"] == "no-status-match"
+    assert not any(marker in json.dumps(result) for marker in public.FAILURE_MARKERS)
+
+
+@pytest.mark.parametrize("limit", ["lines", "bytes"])
+def test_recovery_sidecar_preserves_earliest_bounded_window(limit: str) -> None:
+    """Later log volume must neither displace the initial failure nor extend the local scan bounds."""
+    run_id = "00000000-0000-5000-8000-000000000000"
+    context = {
+        "name": "initial-state-read",
+        "instanceRole": "waiting",
+        "instanceId": run_id,
+        "startedAt": "2026-12-03T03:00:00.000000+00:00",
+        "failedAt": "2026-12-03T03:00:01.000000+00:00",
+    }
+    prefix = f"2026-12-03T03:00:00.500000Z instance={run_id}"
+    first = (
+        f"{prefix} rpc error: code = Unavailable desc = {public.FAILURE_MARKERS[0]}\n"
+    )
+    noise = "later unrelated log\n" * 200 if limit == "lines" else "x" * 65536 + "\n"
+    late = f"{prefix} rpc error: code = PermissionDenied\n"
+    result = public.recovery_sidecar_records(first + noise + late, context)
+    assert result["status"] == "captured"
+    assert result["records"] == [
+        {"timestamp": "2026-12-03T03:00:00.500000+00:00", "grpcStatus": "UNAVAILABLE"}
+    ]
+    assert public.FAILURE_MARKERS[0] not in json.dumps(result)
+
+
+def test_recovery_sidecar_command_failure_is_explicit(
+    recovery_failure: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unavailable sidecar evidence names only the safe collector failure, not its private command."""
+    recovery_failure["operation"] = {
+        "name": "initial-state-read",
+        "instanceRole": "waiting",
+        "instanceId": recovery_failure["runId"],
+        "startedAt": "2026-12-03T03:00:00.000000+00:00",
+        "failedAt": "2026-12-03T03:00:01.000000+00:00",
+    }
+    recovery_failure["podName"] = "custos-workflow-service-abc-def"
+    monkeypatch.setenv("NS", "custos-system")
+
+    def unavailable(args: list[str], *, errors: str = "strict") -> str:
+        """Represent a failed private kubectl read with synthetic sensitive text."""
+        raise RuntimeError(public.FAILURE_MARKERS[0])
+
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=unavailable))
+    result = public.recovery_sidecar_diagnostics(recovery_failure)
+    assert result["status"] == "unavailable" and result["reason"] == "command-failed"
+    assert result["collectionErrorType"] == "RuntimeError" and result["records"] == []
+    assert public.FAILURE_MARKERS[0] not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["status", "missing-status", "operation", "instance", "role", "window", "frames"],
+)
+def test_rpc_diagnostic_validator_rejects_unsafe_context(
+    mode: str,
+    recovery_failure: dict[str, Any],
+) -> None:
+    """Unknown enums, mismatched identities and unbounded frame/time records cannot enter artifacts."""
+    recovery_failure["operation"] = {
+        "name": "initial-state-read",
+        "instanceRole": "waiting",
+        "instanceId": recovery_failure["runId"],
+        "startedAt": "2026-12-03T03:00:00.000000+00:00",
+        "failedAt": "2026-12-03T03:00:01.000000+00:00",
+    }
+    if mode == "status":
+        recovery_failure["exceptions"][0]["grpcStatus"] = public.FAILURE_MARKERS[0]
+    elif mode == "missing-status":
+        del recovery_failure["exceptions"][0]["grpcStatus"]
+    elif mode == "operation":
+        recovery_failure["operation"]["name"] = public.FAILURE_MARKERS[0]
+    elif mode == "role":
+        recovery_failure["operation"]["instanceRole"] = "recovery"
+    elif mode == "instance":
+        recovery_failure["operation"]["instanceId"] = (
+            "10000000-0000-5000-8000-000000000000"
+        )
+    elif mode == "window":
+        recovery_failure["operation"]["failedAt"] = "2026-12-03T03:04:00.000000+00:00"
+    else:
+        recovery_failure["exceptions"][0]["frames"] *= 6
+    with pytest.raises(ValueError):
+        public.validate_recovery_probe_failure(
+            recovery_failure, TAG, recovery_failure["runId"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_probe_operations_preserve_independent_native_errors() -> None:
+    """Concurrent failures retain their own stage/instance and original identity without retrying."""
+    root = "00000000-0000-5000-8000-000000000000"
+    recovered = "10000000-0000-5000-8000-000000000000"
+    errors = [OSError(public.FAILURE_MARKERS[0]), ValueError(public.FAILURE_MARKERS[1])]
+
+    async def fail(error: Exception) -> None:
+        """Yield once to interleave tasks, then propagate the caller's exact error."""
+        await asyncio.sleep(0)
+        raise error
+
+    results = await asyncio.gather(
+        public.recovery_call("active-retry", "waiting", root, fail(errors[0])),
+        public.recovery_call("terminal-retry", "recovery", recovered, fail(errors[1])),
+        return_exceptions=True,
+    )
+    assert results[0] is errors[0] and results[1] is errors[1]
+    records = [public.recovery_probe_failure(error, TAG, root) for error in errors]
+    assert [row["operation"]["name"] for row in records] == [
+        "active-retry",
+        "terminal-retry",
+    ]
+    assert [row["operation"]["instanceId"] for row in records] == [root, recovered]
+    assert not any(marker in json.dumps(records) for marker in public.FAILURE_MARKERS)
 
 
 @pytest.mark.parametrize("outcome_status", ["failed", "succeeded"])

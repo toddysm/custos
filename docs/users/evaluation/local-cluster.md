@@ -101,9 +101,126 @@ success. Follow the approved run cap and
 [safe recovery gate](../../developers/workflow-resume-subscriptions.md#controlled-failure-and-safe-recovery);
 receiver certification and unresolved repair acceptance remain separate.
 
+### Public-start retry safety blocker
+
+[#1071](https://github.com/toddysm/custos/issues/1071) confirms that the original
+Dapr 1.18.9 public scheduling handler does not preserve the accepted execution
+ID. Concurrent active retries are rejected; retrying a completed instance can
+replace its runtime history and execute work a second time. Sending the correct
+ID from the Python client is not sufficient.
+
+Keep the public-start opt-in disabled for production acceptance. After an
+uncertain start, preserve the original accepted snapshot, receipt, key and Dapr
+history for reconciliation; do not purge history, invent a new key, blindly
+resubmit, or convert every `ALREADY_EXISTS` response into success. A separate
+native proof now establishes strict no-replacement on official Dapr 1.19.3
+with bundled Python client 1.19.0. Receipt recovery additionally verifies the
+original workflow name, instance identity and complete accepted envelope through
+public retained-state readback before completing the existing receipt.
+The three `WF_ACCEPTED_START_*` safety settings stay empty/false in every
+shipped profile; this refuses initial preserved starts too, not only retries.
+Disabled or incompatible configuration returns a permanent conflict rather than
+a retryable outage. The settings require a homogeneous compatible app scope, retained
+native history and exclusive non-replacing writers; no production scope is
+certified. The owned disposable deployment-smoke overlay alone attests those
+conditions for its pinned `workflow-service` app; actual authenticated metadata
+is still checked on every start. Its active/completed duplicate probes require
+native `ALREADY_EXISTS`. Its separate lost-acknowledgement recovery assertion
+requires successful verified reconciliation; passing native duplicate refusal
+alone does not make that gate successful. Integrated repair validation and
+documentation are tracked under
+[#1074](https://github.com/toddysm/custos/issues/1074); separately authorized
+deployed acceptance stays with [#1053](https://github.com/toddysm/custos/issues/1053).
+Neither child closure nor disposable smoke evidence certifies a production scope. The
+[native compatibility probe and upstream dependency](../../developers/workflow-api.md#real-runtime-public-start-compatibility-gate)
+document the bounded local reproducer; passing readiness or Helm tests alone
+does not clear this blocker or authorize another deployment.
+
+### Accepted-start upgrade, reconciliation and rollback
+
+This is a safety procedure, not deployment authorization. Keep receiver admission
+paused and public execution disabled while assessing an upgrade; do not treat a
+failed start as evidence that no work was accepted.
+
+1. **Preserve and classify accepted work.** Retain the original request key,
+   workspace/run identity, immutable snapshot and logical identity (if present),
+   fenced receipt, pinned execution binding and native execution/history.
+   Record only safe hashes, equality flags, versions and bounded status labels
+   in shared evidence, not payloads, credentials or raw exception logs. Separate
+   completed receipts, terminal Custos metadata, pending versioned starts and
+   legacy/unknown starts using the
+   [migration table](../../developers/workflow-api.md#accepted-start-compatibility-and-migration).
+   Do not backfill identities, rewrite compiled graphs or manufacture receipts.
+2. **Establish compatibility before enabling any preserved start.** Use official
+   Dapr **1.19.3** control-plane/sidecar/actor-host binaries and bundled Python
+   **`dapr[workflow]==1.19.0`**. Build a clean application environment without
+   `dapr-ext-workflow`; its overlapping modules are not a supported combination.
+   A control-plane upgrade does not restart old sidecars or prove homogeneous
+   actor hosts. Keep admission paused through mixed-version rollout, verify the
+   real target application/version through authenticated metadata, and run the
+   [distinct strict compatibility gate](../../developers/workflow-api.md#real-runtime-public-start-compatibility-gate)
+   on the exact candidate revision. A different patch or client needs renewed
+   compatibility evidence, not a bypass of the version gate.
+3. **Prove retention and writer control for the entire recovery horizon.**
+   Preserve native history as long as accepted work can be retried, including
+   completed executions and recovery from backup. Metadata retention alone is
+   insufficient. Restrict sidecar credentials/network access; exclude alternate
+   unflagged writers, administrative reruns and purge/recreation paths. A
+   retained instance refuses replacement; a purged one can be created again.
+   The runtime metadata check does not inspect purge policy or certify writer
+   exclusivity. If either condition is uncertain, leave the scope disabled.
+4. **Only after separate operational approval, configure the verified scope.**
+   The Workflow subchart exposes `config.acceptedStartScope` (the exact Dapr app
+   ID), `config.acceptedStartHistoryRetained: true` and
+   `config.acceptedStartWritersControlled: true`; in the umbrella chart these
+   are under `workflow-service.config`. They render the three
+   `WF_ACCEPTED_START_*` assertions. All shipped defaults remain empty/false.
+   Keep sidecar tokens, mutual Transport Layer Security (TLS), existing caller
+   authorization and execution bindings intact. Metadata and reconciliation
+   reads use finite `DAPR_API_TIMEOUT_SECONDS` (positive seconds, no suffix), or
+   five seconds when unset; do not disable deadlines to mask a failure.
+5. **Recover only eligible accepted requests, using the original key.** A verified
+   `ALREADY_EXISTS` match completes the existing fenced receipt; it does not
+   create a new logical execution. A successful receipt is not a new workflow
+   completion signal. Confirm stable native execution/history, unchanged input
+   and binding, the original receipt and exactly one activity effect before
+   accepting recovery evidence. Keep local/native checks, hosted checks and
+   separately approved deployed acceptance labeled distinctly.
+
+Use the internal structured outcome, not the public Gateway's generic 503
+alone, when deciding what to do:
+
+| Outcome | Operator action |
+|---|---|
+| `accepted_start_disabled` (409 conflict) | Correct the verified runtime/client/app scope or safety assertions before retrying; redelivery alone cannot fix disabled safety. |
+| `accepted_start_conflict` (409 conflict) | Record the fixed conflict detail, `runId` and any populated status fields; preserve the original snapshot/receipt for authorized reconciliation. The response contains no evidence digests. Never adopt the retained request or substitute a new key. |
+| `accepted_start_unverifiable` (409 conflict) | Preserve missing/malformed-state evidence; establish trustworthy retained input/history before considering any reconciliation. Do not acknowledge manually. |
+| `replay_unsafe` (409 conflict) | Stop automatic replay of legacy/malformed/missing snapshots. There is no supported automatic identity backfill. |
+| Runtime/readback transport unavailability (retryable) | Restore the authenticated dependency and retry only the same accepted request, while retention/writer guarantees still hold. Leave the receipt pending. |
+
+**Already-affected executions:** an upgrade cannot undo a prior duplicate effect
+or recover overwritten native history. Keep admission/replay paused for uncertain
+cases and reconcile original receipts, retained runtime evidence and downstream
+business effects with the responsible operator. Neither a fresh key, a successful
+new run nor a restored database proves the old effect did not happen. Compensation
+or a deliberate new business operation requires its own authorization.
+
+**Rollback:** pause new preserved starts/retries before replacing application or
+runtime versions; clear the accepted-start assertions and keep public execution
+disabled rather than allowing an older writer to recreate accepted work. Preserve
+snapshots, receipts, bindings and native history; do not purge them or relax
+authentication. Disabling creation is not cancellation of running workflows.
+Runtime/application history compatibility must be established separately before
+resuming existing work after downgrade. Unknown history or mixed writers requires
+operator reconciliation, not automatic replay. This procedure grants no additional
+smoke/deployment runs and does not complete
+[#1053](https://github.com/toddysm/custos/issues/1053),
+[#1018](https://github.com/toddysm/custos/issues/1018) or
+[#988](https://github.com/toddysm/custos/issues/988).
+
 ## 1. Prerequisites
 
-The prerequisite installer and deployment smoke tests pin Dapr **1.18.9** with
+The prerequisite installer and deployment smoke tests pin Dapr **1.19.3** with
 mutual TLS enabled. Production caller authentication requires **1.18.6 or
 newer**; upgrade pre-existing older control planes and restart their sidecars
 before enabling the new Trigger mesh authentication. A control-plane upgrade

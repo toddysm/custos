@@ -1,7 +1,7 @@
 """Keep deployed Dapr pins and transport authentication at the approved secure baseline."""
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 import yaml
 
@@ -14,12 +14,14 @@ def test_secure_dapr_pin_is_consistent_across_installation_paths() -> None:
     match = re.search(r'^DAPR_VERSION="(\d+\.\d+\.\d+)"$', script, re.MULTILINE)
     assert match is not None
     version = match.group(1)
-    assert tuple(map(int, version.split("."))) >= (1, 18, 6)
+    assert version == "1.19.3"
     values = yaml.safe_load((ROOT / "deploy/helm/custos/values.yaml").read_text())
     assert values["dapr"]["global"]["tag"] == version
     assert values["dapr"]["global"]["mtls"]["enabled"] is True
     smoke = (ROOT / ".github/workflows/deploy-smoke.yml").read_text()
     assert f"--version {version} \\" in smoke
+    receiver = (ROOT / ".github/workflows/receiver-bindings.yml").read_text()
+    assert f"--version {version} \\" in receiver
     for installer in (script, smoke):
         assert "--set global.mtls.enabled=true" in installer
     images = [
@@ -29,3 +31,13 @@ def test_secure_dapr_pin_is_consistent_across_installation_paths() -> None:
     ]
     assert len(images) == 6
     assert all(image.endswith(":" + version) for image in images)
+
+
+def test_accepted_start_safety_scope_is_not_enabled_by_packaged_defaults() -> None:
+    """Installing a capable runtime is not proof of retained history or writer control."""
+    config = yaml.safe_load(
+        (ROOT / "deploy/helm/charts/workflow-service/values.yaml").read_text()
+    )["config"]
+    assert config["acceptedStartScope"] == ""
+    assert config["acceptedStartHistoryRetained"] is False
+    assert config["acceptedStartWritersControlled"] is False

@@ -1,0 +1,37 @@
+{
+  "outcome": "original defect reproduced; not passing compatibility",
+  "sourceCommit": "ed53a0f50c587d6e40ad02fe007739ca0c8a2c27",
+  "preservedBaselineCommit": "5fcd463",
+  "runtime": "1.18.9",
+  "runtimeSource": "7b4c3832127d09af128e1d8f121117a1ffbc502f",
+  "runtimeDependency": "durabletask-go@v0.12.6",
+  "coreSdk": "1.19.0",
+  "legacyWorkflowExtension": "1.18.3",
+  "grpcio": "1.85.1",
+  "probeSha256": "f82ab135ced1f58d6aefb04953fffc37d5fd9713222476a7231f5c857f3dc416",
+  "evidenceSource": "https://github.com/toddysm/custos/issues/1071#issuecomment-7385502244",
+  "reports": [
+    {
+      "operation": "active-retry",
+      "nativeStatuses": ["ALREADY_EXISTS", "ALREADY_EXISTS"],
+      "outgoingExecutionMatches": true,
+      "outgoingInputMatches": true,
+      "runtimeExecutionMatches": false,
+      "runtimeExecutionRetained": true,
+      "initialHistoryCount": 3,
+      "finalHistoryCount": 3,
+      "activityEffects": 1
+    },
+    {
+      "operation": "completed-retry",
+      "nativeStatuses": ["OK", "ALREADY_EXISTS"],
+      "outgoingExecutionMatches": true,
+      "outgoingInputMatches": true,
+      "runtimeExecutionMatches": false,
+      "runtimeExecutionRetained": false,
+      "initialHistoryCount": 3,
+      "finalHistoryCount": 3,
+      "activityEffects": 2
+    }
+  ]
+}

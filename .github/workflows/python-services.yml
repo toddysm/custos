@@ -550,6 +550,60 @@ jobs:
         # ``.github/workflows/workflow-service-nightly.yml``.
         run: pytest -q --cov=custos_workflow --cov-report=term-missing --cov-fail-under=90 --hypothesis-seed=0
 
+  workflow-service-public-start:
+    name: workflow-service (native strict public start)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: testuser
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: custos_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install workflow and local dependencies
+        run: |
+          pip install -e src/libs/storage-provider-layer[dev] \
+            -e src/libs/custos-postgres[dev] \
+            -e src/libs/custos-cel[dev] \
+            -e src/libs/custos-callctx[dev] \
+            -e src/services/workflow-service[dev]
+      - name: Obtain checksum-verified official native runtime
+        env:
+          DAPR_VERSION: "1.19.3"
+        run: |
+          mkdir "$RUNNER_TEMP/dapr-strict"
+          cd "$RUNNER_TEMP/dapr-strict"
+          for binary in daprd placement scheduler; do
+            archive="${binary}_linux_amd64.tar.gz"
+            base="https://github.com/dapr/dapr/releases/download/v${DAPR_VERSION}"
+            curl --fail --silent --show-error --location --output "$archive" "$base/$archive"
+            curl --fail --silent --show-error --location --output "$archive.sha256" "$base/$archive.sha256"
+            sha256sum --check "$archive.sha256"
+            tar -xzf "$archive"
+          done
+      - name: Prove strict starts and fresh-provider recovery on real isolated runtime
+        env:
+          CUSTOS_DAPR_TEST_BIN: ${{ runner.temp }}/dapr-strict
+          CUSTOS_PG_DSN: postgresql://testuser:testpass@localhost:5432/custos_test
+        run: |
+          python -m pytest -c src/services/workflow-service/pyproject.toml \
+            src/services/workflow-service/tests/integration/test_dapr_strict_start_runtime.py \
+            -m integration --no-cov -q -s --tb=no
+
   workflow-service-integration:
     name: workflow-service (integration vs Postgres)
     runs-on: ubuntu-latest

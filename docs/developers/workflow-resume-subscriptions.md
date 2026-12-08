@@ -161,6 +161,44 @@ not successful verification.
 | `controlled-failure-evidence.json` | Successful verification of the deliberately failed wait, not a cancellation outcome or historical-503 correction. |
 | `controlled-failure-diagnostics.json` | Diagnostics for the separate controlled proof, including its expected failed step or a failed proof attempt. |
 
+When `failedPhase` is `runtime-start-recovery`, inspect `recoveryProbeFailure`
+for the exec exit code and exact-source correlation:
+
+- `operation` identifies a fixed stage, `waiting` or `recovery` instance role,
+  instance ID and UTC start/failure window. Concurrent calls annotate their own
+  original exception; diagnostics do not retry or replace the failing operation.
+- Each exception includes an allowlisted native `grpcStatus` (or `null` for
+  non-gRPC exceptions or when gRPC itself cannot be imported), up to four
+  relevant probe/application frames plus the
+  deepest frame, and explicit `framesTruncated`. At most five exceptions are
+  retained, with `chainTruncated` identifying an incomplete chain.
+- `podName` identifies the actual tested-image probe pod, not an arbitrary
+  deployment replica. `recoverySidecarDiagnostics` reads only its Dapr sidecar,
+  reading forward from the failed operation's start, bounded to the first
+  64 KiB and then the first 200 lines locally, rather than a tail of newer
+  logs that could discard the failure window. It retains up
+  to five known gRPC status enums whose log line contains the exact instance
+  ID and a timestamp in the operation window (with five seconds of delivery
+  tolerance after failure).
+
+Sidecar `captured` records are correlated diagnostic candidates, not a causal
+server explanation. Standard `code = CamelCase` gRPC text is supported; other
+formats, missing instance/time matches, absent operation/pod identity and failed
+collection are explicitly `uncorrelated` or `unavailable`, with a fixed reason
+and safe collection-error type where applicable. These gaps must not be inferred
+as transport, authentication or duplicate-instance causes. `no-status-match`
+means an instance/time-matched line has no recognized status, including ordinary
+non-error lines; it does not assert an unsupported log format. A missing gRPC
+import still produces the native import-error record and failing child exit.
+
+Messages, request payloads, metadata, locals, source text and private stdout/stderr
+are excluded; unknown status values are never copied. Collection happens before
+the existing owned cleanup, without changing its lifetime or acceptance gates.
+`exec-exit` or `invalid-record` explicitly means no valid causal record was
+retained; neither category nor a diagnostic record is recovery-success evidence.
+Local tests use an actual failing gRPC server and the installed SDK through the
+CLI/exec/artifact path; this verifies diagnostic plumbing, not deployed recovery.
+
 The controlled step runs after the ordinary lifecycle step. If an earlier step
 fails, the controlled step can be skipped and its files absent. Conversely, a
 green controlled proof deliberately retains `diagnosticOnly: true` and

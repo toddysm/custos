@@ -42,7 +42,7 @@ set -euo pipefail
 
 # --- Pinned versions (keep in sync with deploy/helm/custos/Chart.yaml and
 #     deploy/offline/images.txt) ---------------------------------------------
-DAPR_VERSION="1.18.9"
+DAPR_VERSION="1.19.3"
 ENVOY_GATEWAY_VERSION="1.8.1"
 CERT_MANAGER_VERSION="v1.20.2"
 PROMETHEUS_VERSION="29.10.0"

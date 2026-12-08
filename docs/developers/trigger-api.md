@@ -511,8 +511,21 @@ even if subscription configuration changes. Terminal dispatch/capture clears the
 pending snapshot; bounded retention cleanup can erase expired orphan payloads
 without deleting identity/fencing metadata or rematching a new target.
 
-Starts use the original deterministic run ID and the runtime's atomic
-ignore-existing policy, including completed instances. Resumes use protocol-2
+Starts use the original deterministic run ID and a separately persisted logical
+accepted-start identity; Dapr's native execution ID may differ. The selected
+1.19.3 runtime and bundled Python 1.19.0 client can enforce strict public
+instance-ID uniqueness, preserving native history and one effect under retries.
+`ALREADY_EXISTS` alone is not an acknowledgement of the accepted request.
+The delivery controller acknowledges a retry only after public retained-state
+readback verifies the original workflow name, instance identity and complete
+canonical accepted envelope. Missing, malformed or conflicting evidence fails
+closed; transport uncertainty remains retryable. Production recovery stays default-off.
+See the [safety scope and distinct native gates](workflow-api.md#real-runtime-public-start-compatibility-gate);
+do not certify durable receiver retry safety from SDK or actor-level tests.
+The original 1.18.9 failure and identity-equality assertion remain preserved.
+The Python SDK's deprecated reuse-policy argument is not sufficient. Pending legacy snapshots
+without that execution ID fail explicitly with `replay_unsafe` rather than
+rescheduling under a new execution. Resumes use protocol-2
 channels bound to workspace, run, step and event name, plus durable consumer
 acknowledgement. Retrying an uncertain send therefore cannot satisfy a later
 same-name wait. Run inputs persist the protocol choice and compiled graph before
@@ -738,7 +751,7 @@ and GET for subscription discovery. There is no blanket webhook-prefix bypass.
 Configure Dapr's [app API token authentication](https://docs.dapr.io/operations/security/app-api-token/)
 and supply the same secret to Trigger through `APP_API_TOKEN`. Requests must
 carry the sidecar's `dapr-api-token`. Dapr **>=1.18.6 with mutual TLS** is
-required (the deployment pin is stable **1.18.9**); older runtimes do not
+required (the deployment pin is stable **1.19.3**); older runtimes do not
 authenticate caller headers. Resume calls require `dapr-caller-app-id` and
 `dapr-caller-namespace` to match `TRIGGER_WORKFLOW_APP_ID` and
 `TRIGGER_WORKFLOW_NAMESPACE`. These are identities, not HTTP addresses.
