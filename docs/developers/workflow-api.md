@@ -212,11 +212,14 @@ releases its claim and exposes a permanent `workflow.run_state_conflict` (409)
 with an `accepted_start_disabled` detail rather than inviting endless redelivery.
 Actual metadata transport failures remain retryable runtime unavailability.
 Discovery and creation preserve endpoint/TLS selection, authentication and
-owned-channel cleanup. Metadata and reconciliation reads use
+owned-channel cleanup. Preserved creation, metadata and reconciliation reads use
 `DAPR_API_TIMEOUT_SECONDS` when set (numeric,
 finite and positive, without a unit suffix), otherwise a five-second deadline;
-invalid text is also a permanent disabled-start error. Ordinary scheduling retains
-its existing SDK timeout behavior. Ordinary non-preserved scheduling remains unchanged.
+invalid text is also a permanent disabled-start error. An explicit creation
+deadline is preserved. Creation deadline expiry remains retryable runtime
+unavailability; retry only the same accepted request through strict uniqueness
+and retained-envelope reconciliation. Ordinary non-preserved scheduling retains
+its existing SDK timeout behavior.
 
 These settings are **operator assertions, not automatic certification**. Their
 scope must have retained native history for the entire accepted-recovery horizon,

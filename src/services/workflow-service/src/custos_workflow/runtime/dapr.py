@@ -46,7 +46,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import grpc
-from dapr.clients.grpc.interceptors import DaprClientTimeoutInterceptor
+from dapr.clients.grpc.interceptors import DaprClientTimeoutInterceptor, _ClientCallDetails
 from dapr.conf import settings
 from dapr.conf.helpers import GrpcEndpoint
 
@@ -471,7 +471,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _accepted_start_timeout() -> float:
-    """Bound accepted-start metadata and evidence reads to configured seconds or five seconds."""
+    """Bound accepted-start RPCs to configured seconds or five seconds."""
     try:
         timeout = (
             5.0
@@ -555,11 +555,21 @@ class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
 
         Dapr generates its own native execution ID. The supplied logical ID is
         also in immutable input; equality with native identity is not promised.
+        Supply a finite creation deadline only when the caller has none.
         """
         if not isinstance(request, CreateInstanceRequest):
             raise TypeError("preserved-start channel only accepts workflow creation")
         request.executionId.value = self.execution_id
         request.enforceUniqueInstanceId = True
+        if client_call_details.timeout is None:
+            client_call_details = _ClientCallDetails(
+                client_call_details.method,
+                _accepted_start_timeout(),
+                client_call_details.metadata,
+                client_call_details.credentials,
+                client_call_details.wait_for_ready,
+                client_call_details.compression,
+            )
         return continuation(client_call_details, request)
 
 
@@ -588,10 +598,12 @@ class WorkflowClient:
         Preserved starts require persisted identity, explicit history/writer
         assertions and the verified runtime/client pair. ALREADY_EXISTS is
         propagated, not acknowledged: accepted-envelope reconciliation is a
-        separate controller obligation. Authentication, TLS, SDK timeouts and
-        owned-channel cleanup apply to both metadata and creation. Disabled or
-        incompatible configuration raises AcceptedStartDisabledError before
-        creation; metadata transport failures retain their native RPC status.
+        separate controller obligation. Metadata and creation use finite
+        configured deadlines, or five seconds when unset; explicit creation
+        deadlines are preserved. Authentication, TLS and owned-channel cleanup
+        apply to both calls. Disabled or incompatible configuration raises
+        AcceptedStartDisabledError before creation; transport failures retain
+        their native RPC status.
         """
         if request.preserve_existing and (not request.instance_id or not request.execution_id):
             raise ValueError("preserved start requires instance and persisted execution IDs")

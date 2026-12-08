@@ -31,6 +31,7 @@ from unittest.mock import MagicMock
 
 import grpc
 import pytest
+from dapr.clients.grpc.interceptors import _ClientCallDetails
 from dapr.conf import settings
 from dapr.ext.workflow import WorkflowStatus
 from dapr.ext.workflow._durabletask.internal import protos as workflow_pb
@@ -272,8 +273,16 @@ def start_requests(
     requests: list[tuple[Any, tuple[tuple[str, str | bytes], ...]]] = []
 
     def record(request: Any, context: grpc.ServicerContext) -> Any:
-        """Acknowledge the real wire request without modeling runtime deduplication."""
+        """Check strict creation's wire deadline without modeling runtime deduplication."""
         requests.append((request, tuple(context.invocation_metadata())))
+        if request.enforceUniqueInstanceId:
+            timeout = (
+                5.0
+                if settings.DAPR_API_TIMEOUT_SECONDS is None
+                else float(settings.DAPR_API_TIMEOUT_SECONDS)
+            )
+            remaining = context.time_remaining()
+            assert remaining is not None and 0 < remaining <= timeout + 0.05
         return workflow_pb.CreateInstanceResponse(instanceId=request.instanceId)
 
     def metadata(_request: Any, context: grpc.ServicerContext) -> GetMetadataResponse:
@@ -454,10 +463,10 @@ async def test_preserved_start_requires_authenticated_safety_scope(
 
 
 @pytest.mark.parametrize("timeout", [None, "0.5"])
-async def test_preserved_start_metadata_always_has_a_finite_deadline(
+async def test_preserved_start_metadata_and_creation_always_have_finite_deadlines(
     start_requests: list[Any], monkeypatch: pytest.MonkeyPatch, timeout: str | None
 ) -> None:
-    """Check the real metadata RPC deadline with an unset or explicit SDK setting."""
+    """Check both real RPC deadlines with an unset or explicit SDK setting."""
     monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", timeout)
     await WorkflowClient().schedule_new_workflow(
         ScheduleWorkflowRequest(
@@ -465,6 +474,22 @@ async def test_preserved_start_metadata_always_has_a_finite_deadline(
         )
     )
     assert len(start_requests) == 1
+
+
+def test_preserved_start_keeps_an_explicit_creation_deadline() -> None:
+    """A caller's shorter deadline and other call options survive strict interception."""
+    details = _ClientCallDetails(
+        "/TaskHubSidecarService/StartInstance",
+        0.125,
+        (("dapr-api-token", "synthetic-token"),),
+        None,
+        True,
+        grpc.Compression.Gzip,
+    )
+    continuation = MagicMock()
+    request = workflow_pb.CreateInstanceRequest(instanceId="saved")
+    transport._StartExecutionId("logical").intercept_unary_unary(continuation, details, request)
+    assert continuation.call_args.args[0] is details
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1", "inf", "nan", "5s", ""])

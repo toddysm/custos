@@ -161,6 +161,7 @@ class RaiseRunEventRequest:
 __all__ = [
     "TERMINAL_STATUSES",
     "AcceptedStartDisabledError",
+    "AcceptedStartUnverifiableError",
     "GetRunStateRequest",
     "PauseRunRequest",
     "RaiseRunEventRequest",
