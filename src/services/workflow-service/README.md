@@ -123,6 +123,16 @@ runtime inputs retain only the original non-secret execution reference. See
 [Caller-bound public execution](../../../docs/developers/workflow-api.md#caller-bound-public-execution)
 for provisioning restrictions, rollout and replay behavior.
 
+Accepted-start recovery uses a persisted **logical** identity; Dapr's native
+execution identity may differ. Strict uniqueness and exact retained-input
+verification work only while native history is retained and every writer uses
+the compatible path. There is no automatic legacy-identity backfill or safe
+purge/recreation fallback. See the
+[compatibility/migration contract](../../../docs/developers/workflow-api.md#accepted-start-compatibility-and-migration)
+and [operator upgrade/rollback procedure](../../../docs/users/evaluation/local-cluster.md#accepted-start-upgrade-reconciliation-and-rollback).
+Keep the original failing-runtime baseline distinct from repaired native checks;
+neither local proof nor hosted smoke certifies a production recovery scope.
+
 ## Local development
 
 ```bash

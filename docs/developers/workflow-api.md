@@ -1,6 +1,6 @@
 # Workflow Service Public API
 
-Last Updated: 2026-06-04
+Last Updated: 2026-12-07
 
 ## Audience
 
@@ -193,8 +193,9 @@ snapshot is rejected before
 scheduling with permanent `409 replay_unsafe: accepted start payload is malformed`,
 distinct from retained-evidence failures and legacy missing identity. It requires
 operator reconciliation rather than automatic retries or new identity generation.
-Integrated/deployed acceptance remains separate
-under [#1074](https://github.com/toddysm/custos/issues/1074).
+Integrated repair validation/documentation remains separate
+under [#1074](https://github.com/toddysm/custos/issues/1074); separately authorized
+deployed acceptance remains [#1053](https://github.com/toddysm/custos/issues/1053).
 
 All shipped profiles disable preserved starts, including the first version-2
 receiver or opted-in public start, not only recovery. Before every preserved creation,
@@ -314,6 +315,39 @@ older snapshots. A pending older snapshot without a persisted execution ID
 returns `409 replay_unsafe` instead of generating an ID and risking another
 execution. Keep that accepted snapshot and reconcile it operationally; retrying
 with a new public key is not safe recovery.
+
+#### Accepted-start compatibility and migration
+
+The safety gate applies to every initial or retrying **preserved** start, whether
+from version-2 Trigger delivery or caller-bound public execution. Ordinary
+non-preserved scheduling, public read/cancel authentication and private Trigger
+authorization keep their existing contracts. The public execution opt-in alone
+does not enable the accepted-start safety scope.
+
+There is no automatic snapshot backfill or new schema migration for this repair:
+
+| Existing durable evidence | Supported handling |
+|---|---|
+| Matching completed receipt | Return its original run reference and extend retention; do not schedule again. |
+| Pending receipt with terminal Custos run metadata and a saved start | Complete the existing lifecycle/receipt path without scheduling. This is metadata recovery, not proof of native identity equality. |
+| Pending protocol-2/3 snapshot with a saved logical identity | Retry only in a verified safety scope. Use the original run ID, binding, graph string, inputs and key; reconcile `ALREADY_EXISTS` against the entire retained envelope. |
+| Pending snapshot without logical identity, malformed snapshot, or existing run without a versioned snapshot | Refuse automatic scheduling with `replay_unsafe`; preserve evidence for operator reconciliation. |
+| History/input absent, conflicting or unreadable after `ALREADY_EXISTS` | Do not acknowledge or create through another path. Conflict/unverifiable evidence needs reconciliation; transport failures remain retryable with the same accepted request. |
+
+`WF_RUN_HISTORY_RETENTION`, receipt `retain_until` and metadata backups do not
+configure or prove Dapr native-history retention. A successful strict create
+cannot distinguish a never-created instance from an instance whose history was
+purged. Missing retained-state **readback after a duplicate** fails closed;
+purge followed by successful creation is not automatically detected. Do not
+assert retained history where that distinction is unknown, or use these tests
+as evidence that purge/recreation is safe. The suite injects absent/malformed
+readback and transport failures without deleting native history.
+
+The [operator upgrade, reconciliation and rollback procedure](../users/evaluation/local-cluster.md#accepted-start-upgrade-reconciliation-and-rollback)
+defines the pre-enable evidence and handling of already-affected executions.
+Neither upgrading nor disabling preserved starts reverses prior duplicate
+activity effects. Restoring old application/runtime versions is not permission
+to replay accepted work through an older unprotected client.
 
 Fresh caller-bound input validation retains the same `422
 workflow.validator.inputs_schema_error` response and `validation` extension as
