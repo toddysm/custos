@@ -122,7 +122,15 @@ class TriggerDeliveryController:
         *,
         execution_identity: ExecutionIdentity | None = None,
     ) -> RunRef | None:
-        """Recover previously validated work without Catalog, preserving legacy run identity."""
+        """Recover previously validated work without Catalog or a new accepted identity.
+
+        A matching completed receipt returns its original reference without
+        scheduling; terminal run metadata can finish pending publication too.
+        Other saved starts must pass strict scheduling/reconciliation, so a
+        pending legacy snapshot without logical identity fails replay_unsafe.
+        Neither a missing snapshot for an existing run nor a changed request
+        permits a fresh start under the same key.
+        """
         run_id = derive_run_id(workspace_id, idempotency_key)
         row = await self.provider.get_delivery(WorkspaceId(workspace_id), "workflow-start", run_id)
         expected = self._start_fingerprint(workflow_version_id, inputs, execution_identity)
@@ -264,6 +272,9 @@ class TriggerDeliveryController:
         Only ALREADY_EXISTS permits readback; it is never sufficient by itself.
         Invalid evidence/configuration releases the claim and returns a permanent
         conflict. Transport/read uncertainty remains retryable, never success.
+        Native history retention is a prerequisite: a runtime that has forgotten
+        an instance can accept creation rather than return ALREADY_EXISTS. This
+        method cannot infer whether missing history was purged or never existed.
         """
         run_id = RunId(saved.run_id)
         try:

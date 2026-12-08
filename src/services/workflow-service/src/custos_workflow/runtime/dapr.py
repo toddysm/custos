@@ -26,6 +26,13 @@ the Run-Controller-public :class:`RunStatus` enum lives here too — the
 two enums have identical members but differ on the underlying values
 (``WorkflowStatus`` uses sequential integers; :class:`RunStatus` uses
 lowercase string names that surface in audit payloads).
+
+Preserved starts use the persisted logical accepted identity, not equality
+with Dapr's generated native execution ID. Strict uniqueness protects retained
+instances only; the capability check verifies runtime/app metadata and operator
+assertions, not history retention or the absence of alternate writers.
+ALREADY_EXISTS propagates to the delivery controller for exact retained-input
+verification. This adapter cannot make a purged instance safe to recreate.
 """
 
 from __future__ import annotations
