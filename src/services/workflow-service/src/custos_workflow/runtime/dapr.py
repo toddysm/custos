@@ -635,14 +635,16 @@ class WorkflowClient:
         a bounded status before propagating. This avoids high-level SDK logging
         of raw backend details and text-based missing-instance detection.
         Evidence reads have the same finite timeout as capability metadata.
-        Undecodable retained state raises AcceptedStartUnverifiableError.
+        Missing wire identity or undecodable retained state raises
+        AcceptedStartUnverifiableError. Returned state preserves the wire
+        instance ID so callers can reject a different instance.
         Endpoint/TLS, authentication, message-size limits and owned-channel
         cleanup are preserved. Ordinary reads are unchanged.
         """
         if request.accepted_start:
 
             def _read() -> RunState | None:
-                """Read retained evidence off-loop without emitting SDK error details."""
+                """Preserve retained wire identity without emitting SDK error details."""
                 timeout = _accepted_start_timeout()
                 endpoint = GrpcEndpoint(getAddress())
                 metadata = (
@@ -679,8 +681,13 @@ class WorkflowClient:
                         status = error.code().name if isinstance(error, grpc.Call) else "UNKNOWN"
                         _LOGGER.warning("accepted-start state read failed: %s", status)
                         raise
+                instance_id = response.workflowState.instanceId
+                if response.exists and not instance_id:
+                    raise AcceptedStartUnverifiableError(
+                        "retained runtime instance identity is missing"
+                    )
                 try:
-                    state = new_orchestration_state(request.instance_id, response)
+                    state = new_orchestration_state(instance_id, response)
                     return _run_state_from_dapr(WorkflowState(state)) if state is not None else None
                 except ValueError:
                     raise AcceptedStartUnverifiableError(

@@ -144,14 +144,16 @@ async def test_get_workflow_state_returns_none_when_sdk_returns_none() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "exists", "unknown", "timeout"),
+    ("status", "exists", "unknown", "timeout", "wire_id"),
     [
-        (None, True, False, "0.5"),
-        (None, False, False, "0.5"),
-        (grpc.StatusCode.UNAVAILABLE, False, False, "0.5"),
-        (grpc.StatusCode.NOT_FOUND, False, False, "0.5"),
-        (None, True, True, "0.5"),
-        (None, True, False, None),
+        (None, True, False, "0.5", "accepted-run"),
+        (None, False, False, "0.5", "accepted-run"),
+        (grpc.StatusCode.UNAVAILABLE, False, False, "0.5", "accepted-run"),
+        (grpc.StatusCode.NOT_FOUND, False, False, "0.5", "accepted-run"),
+        (None, True, True, "0.5", "accepted-run"),
+        (None, True, False, None, "accepted-run"),
+        (None, True, False, "0.5", ""),
+        (None, True, False, "0.5", "different-run"),
     ],
 )
 async def test_accepted_read_uses_actual_sdk_without_private_error_output(
@@ -162,8 +164,9 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
     exists: bool,
     unknown: bool,
     timeout: str | None,
+    wire_id: str,
 ) -> None:
-    """Preserve authenticated SDK reads/deadlines/cleanup without logging private details."""
+    """Preserve wire identity/deadlines/cleanup and reject missing evidence privately."""
     private = "synthetic-private-read-detail"
     channels: list[grpc.Channel] = []
     real_channel = grpc.insecure_channel
@@ -188,6 +191,7 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
             context.abort(status, detail)
         response = workflow_pb.GetInstanceResponse(exists=exists)
         if exists:
+            response.workflowState.instanceId = wire_id
             response.workflowState.name = "workflow"
             response.workflowState.workflowStatus = workflow_pb.ORCHESTRATION_STATUS_RUNNING
             if unknown:
@@ -230,10 +234,14 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
             elif unknown:
                 with pytest.raises(AcceptedStartUnverifiableError, match="cannot be decoded"):
                     await client.get_workflow_state(request)
+            elif exists and not wire_id:
+                with pytest.raises(AcceptedStartUnverifiableError, match="identity is missing"):
+                    await client.get_workflow_state(request)
             else:
                 state = await client.get_workflow_state(request)
                 if exists:
                     assert state is not None and state.status is RunStatus.RUNNING
+                    assert state.instance_id == wire_id
                     assert state.serialized_input == '{"accepted":true}'
                 else:
                     assert state is None

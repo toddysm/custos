@@ -182,7 +182,10 @@ or transport failures during readback, remain retryable unavailability; they
 never acknowledge acceptance. Reconciliation reads use the public SDK transport
 without its high-level raw-error logging or text-based missing-instance detection.
 Only bounded RPC status diagnostics are logged; authentication, configured
-deadlines and owned-channel cleanup remain in effect. An unknown native status
+deadlines and owned-channel cleanup remain in effect. The returned native
+instance ID must be present and match the accepted instance; the request ID is
+never substituted as evidence. A missing wire ID is unverifiable; a different
+wire ID is a conflict. An unknown native status
 that the SDK cannot decode is unverifiable, leaves the receipt pending and
 releases the claim. Evidence reads use the same finite timeout as metadata reads,
 including the five-second fallback when unset. A malformed **saved**
