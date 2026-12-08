@@ -18,3 +18,6 @@ data:
   WF_REGISTER_SUB_MAX_RETRIES: {{ .Values.config.registerSubMaxRetries | quote }}
   WF_EXPR_TIMEOUT_MS: {{ .Values.config.exprTimeoutMs | quote }}
   WF_IDEMPOTENCY_KEY_TTL: {{ .Values.config.idempotencyKeyTtl | quote }}
+  WF_ACCEPTED_START_SCOPE: {{ .Values.config.acceptedStartScope | quote }}
+  WF_ACCEPTED_START_HISTORY_RETAINED: {{ .Values.config.acceptedStartHistoryRetained | quote }}
+  WF_ACCEPTED_START_WRITERS_CONTROLLED: {{ .Values.config.acceptedStartWritersControlled | quote }}

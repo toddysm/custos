@@ -118,6 +118,11 @@ config:
   registerSubMaxRetries: 5
   exprTimeoutMs: 100
   idempotencyKeyTtl: PT24H
+  # Default-off: the app scope must have retained history, homogeneous
+  # compatible sidecars, and no purge or alternate replacing writer.
+  acceptedStartScope: ""
+  acceptedStartHistoryRetained: false
+  acceptedStartWritersControlled: false
 
 # Sibling-service endpoints. Defaults match the in-cluster Service names
 # emitted by the corresponding subcharts; override per-profile when those

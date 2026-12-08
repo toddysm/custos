@@ -13,7 +13,7 @@ Deployment binds:
 
 | Container env source | Carries |
 |---|---|
-| ConfigMap `<release>-workflow-service` | `WF_DAPR_WORKFLOW_COMPONENT`, `WF_PUBLISH_TOPIC`, `WF_ARM_ENDPOINT`, `WF_TS_ENDPOINT`, `WF_CONNECTOR_ENDPOINT`, `WF_CATALOG_ENDPOINT`, `WF_RUN_HISTORY_RETENTION`, `WF_RESUME_SUB_DEFAULT_TTL`, `WF_REGISTER_SUB_MAX_RETRIES`, `WF_EXPR_TIMEOUT_MS`, `WF_IDEMPOTENCY_KEY_TTL` |
+| ConfigMap `<release>-workflow-service` | `WF_DAPR_WORKFLOW_COMPONENT`, `WF_PUBLISH_TOPIC`, `WF_ARM_ENDPOINT`, `WF_TS_ENDPOINT`, `WF_CONNECTOR_ENDPOINT`, `WF_CATALOG_ENDPOINT`, `WF_RUN_HISTORY_RETENTION`, `WF_RESUME_SUB_DEFAULT_TTL`, `WF_REGISTER_SUB_MAX_RETRIES`, `WF_EXPR_TIMEOUT_MS`, `WF_IDEMPOTENCY_KEY_TTL`, `WF_ACCEPTED_START_SCOPE`, `WF_ACCEPTED_START_HISTORY_RETAINED`, `WF_ACCEPTED_START_WRITERS_CONTROLLED` |
 | Secret `<release>-workflow-service` (materialized by ExternalSecret when `externalSecret.enabled=true`) | None in v1 — stub for forward compatibility |
 
 `HOST` / `PORT` come from the container image defaults (`0.0.0.0:8080`); the
@@ -43,6 +43,13 @@ will touch:
 - `externalSecret.enabled` / `externalSecret.data[]` — forward-compatible
   stub. v1 ships no secret env vars; leave disabled unless a downstream
   profile injects bespoke secrets.
+- `config.acceptedStartScope`, `config.acceptedStartHistoryRetained`,
+  `config.acceptedStartWritersControlled` — default empty/false/false. An upgrade
+  to Dapr 1.19.3 does not establish a safe accepted-start recovery scope.
+  Leave disabled without retained history, homogeneous compatible sidecars and
+  controlled non-replacing writers. These assertions do not implement
+  accepted-envelope reconciliation. See the
+  [runtime safety contract](../../../../docs/developers/workflow-api.md#real-runtime-public-start-compatibility-gate).
 
 ## Failure modes covered
 

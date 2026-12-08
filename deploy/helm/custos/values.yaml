@@ -227,7 +227,7 @@ dapr:
   install: true
   global:
     registry: ghcr.io/dapr
-    tag: "1.18.9"
+    tag: "1.19.3"
     mtls:
       enabled: true
     # Control-plane high availability — flipped on by the HA profile overlays.

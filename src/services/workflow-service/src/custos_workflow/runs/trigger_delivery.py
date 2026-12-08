@@ -1,7 +1,8 @@
 """Version-2 Trigger delivery: durable receipts and restart-safe runtime effects.
 
-Starts persist an execution ID for Dapr's atomic same-execution retry across
-active and terminal statuses while runtime history is retained.
+Starts persist a logical accepted identity. Strict runtime uniqueness refuses
+replacement while history is retained; native execution identity may differ.
+ALREADY_EXISTS is acknowledged only after exact retained-envelope verification.
 Resumes use a distinct channel per logical step and a consumer acknowledgement,
 so replay of an uncertain send cannot satisfy a later same-name wait.
 Opted-in caller-bound public starts share this durable primitive without
@@ -30,7 +31,7 @@ from custos_spl.interfaces.delivery import (
     resume_identity,
 )
 from custos_spl.interfaces.metadata_store import Run
-from grpc import RpcError
+from grpc import Call, RpcError, StatusCode
 
 from custos_workflow.bindings.registry import ActivityTypeRegistry
 from custos_workflow.compiler import RunMeta
@@ -58,10 +59,41 @@ from custos_workflow.runtime._common import (
     TERMINAL_STATUSES as RUNTIME_TERMINAL_STATUSES,
 )
 from custos_workflow.runtime._common import (
+    AcceptedStartDisabledError,
+    AcceptedStartUnverifiableError,
     GetRunStateRequest,
     RaiseRunEventRequest,
     ScheduleWorkflowRequest,
 )
+from custos_workflow.runtime._common import (
+    RunStatus as RuntimeRunStatus,
+)
+
+
+def _unique_input_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous JSON keys at every level of retained accepted input."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate accepted input field")
+        result[key] = value
+    return result
+
+
+def _accepted_start_input(serialized: str) -> RunInput:
+    """Decode a complete protocol-2/3 envelope without defaults, coercion or dropped fields.
+
+    Compare the canonical original object with the wire round trip, not just
+    business input. The compiled graph remains its immutable byte-stable string.
+    Legacy identity absence is left to the caller's replay-unsafe guard.
+    """
+    payload = json.loads(serialized, object_pairs_hook=_unique_input_fields)
+    if not isinstance(payload, dict) or payload.get("delivery_protocol") not in (2, 3):
+        raise ValueError("accepted input requires a supported durable envelope")
+    request = RunInput.from_dict(payload)
+    if delivery_fingerprint(payload) != delivery_fingerprint(request.to_dict()):
+        raise ValueError("accepted input is incomplete or noncanonical")
+    return request
 
 
 class TriggerDeliveryController:
@@ -227,9 +259,20 @@ class TriggerDeliveryController:
         return await self._schedule(saved, claim)
 
     async def _schedule(self, saved: WorkflowStart, claim: DeliveryReceipt) -> RunRef:
-        """Retry the persisted runtime execution; never invent an ID for an older snapshot."""
-        request = RunInput.from_dict(json.loads(saved.input_json))
+        """Create strictly or verify retained acceptance before completing the receipt.
+
+        Only ALREADY_EXISTS permits readback; it is never sufficient by itself.
+        Invalid evidence/configuration releases the claim and returns a permanent
+        conflict. Transport/read uncertainty remains retryable, never success.
+        """
         run_id = RunId(saved.run_id)
+        try:
+            request = _accepted_start_input(saved.input_json)
+        except (ValueError, TypeError, KeyError):
+            await self.provider.release_delivery(claim)
+            raise RunStateConflictError(
+                "replay_unsafe: accepted start payload is malformed", run_id=str(run_id)
+            ) from None
         if not request.runtime_execution_id:
             await self.provider.release_delivery(claim)
             raise RunStateConflictError(
@@ -237,15 +280,29 @@ class TriggerDeliveryController:
                 run_id=str(run_id),
             )
         try:
-            scheduled = await self.runtime.schedule_new_workflow(
-                ScheduleWorkflowRequest(
-                    workflow=WORKFLOW_NAME,
-                    instance_id=str(run_id),
-                    input=request.to_dict(),
-                    preserve_existing=True,
-                    execution_id=request.runtime_execution_id,
+            try:
+                scheduled = await self.runtime.schedule_new_workflow(
+                    ScheduleWorkflowRequest(
+                        workflow=WORKFLOW_NAME,
+                        instance_id=str(run_id),
+                        input=request.to_dict(),
+                        preserve_existing=True,
+                        execution_id=request.runtime_execution_id,
+                    )
                 )
-            )
+            except RpcError as exc:
+                if not isinstance(exc, Call) or exc.code() != StatusCode.ALREADY_EXISTS:
+                    raise
+                await self._verify_accepted_start(saved, request)
+                scheduled = str(run_id)
+        except AcceptedStartDisabledError as exc:
+            await self.provider.release_delivery(claim)
+            raise RunStateConflictError(
+                f"accepted_start_disabled: {exc}", run_id=str(run_id)
+            ) from exc
+        except RunStateConflictError:
+            await self.provider.release_delivery(claim)
+            raise
         except (OSError, TimeoutError, RpcError) as exc:
             await self.provider.release_delivery(claim)
             raise WorkflowRuntimeUnavailableError(
@@ -258,6 +315,56 @@ class TriggerDeliveryController:
                 "runtime returned a different delivery identity", run_id=str(run_id)
             )
         return await self._complete_start(saved, claim)
+
+    async def _verify_accepted_start(self, saved: WorkflowStart, request: RunInput) -> None:
+        """Require public retained state to match the entire saved request after a duplicate.
+
+        Never compare through the legacy defaulting parser alone. Missing state,
+        unknown status, wrong instance/name, malformed or divergent envelopes are
+        conflicts with fixed diagnostics, not permission to create or acknowledge.
+        Native read failures use status-only diagnostics and propagate to the
+        existing retryable transport mapping.
+        """
+        try:
+            state = await self.runtime.get_workflow_state(
+                GetRunStateRequest(
+                    instance_id=saved.run_id, fetch_payloads=True, accepted_start=True
+                )
+            )
+        except AcceptedStartUnverifiableError:
+            raise RunStateConflictError(
+                "accepted_start_unverifiable: retained runtime state is malformed",
+                run_id=saved.run_id,
+            ) from None
+        if (
+            state is None
+            or state.status is RuntimeRunStatus.UNKNOWN
+            or state.serialized_input is None
+        ):
+            raise RunStateConflictError(
+                "accepted_start_unverifiable: retained runtime evidence is missing",
+                run_id=saved.run_id,
+            )
+        if state.instance_id != saved.run_id or state.name != WORKFLOW_NAME:
+            raise RunStateConflictError(
+                "accepted_start_conflict: retained runtime identity differs", run_id=saved.run_id
+            )
+        try:
+            retained = _accepted_start_input(state.serialized_input)
+        except (ValueError, TypeError, KeyError):
+            raise RunStateConflictError(
+                "accepted_start_unverifiable: retained runtime input is malformed",
+                run_id=saved.run_id,
+            ) from None
+        if not retained.runtime_execution_id:
+            raise RunStateConflictError(
+                "accepted_start_unverifiable: retained accepted identity is missing",
+                run_id=saved.run_id,
+            )
+        if delivery_fingerprint(retained.to_dict()) != delivery_fingerprint(request.to_dict()):
+            raise RunStateConflictError(
+                "accepted_start_conflict: retained accepted envelope differs", run_id=saved.run_id
+            )
 
     async def _complete_start(self, saved: WorkflowStart, claim: DeliveryReceipt) -> RunRef:
         """Acknowledge lifecycle publication without rescheduling an already-terminal run."""

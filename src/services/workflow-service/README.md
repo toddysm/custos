@@ -91,6 +91,9 @@ Per [`design/components/workflow-service/design.md`](../../../design/components/
 | `WF_RESUME_SUB_SWEEP_INTERVAL` | No | `300` | Seconds between background sweeps that reap TTL-expired resume-subscription mirror rows. |
 | `WF_EXPR_TIMEOUT_MS` | No | `100` | Per-expression evaluation timeout. |
 | `WF_IDEMPOTENCY_KEY_TTL` | No | `PT24H` | Window for `(workspaceId, StartRun idempotencyKey)` dedup. |
+| `WF_ACCEPTED_START_SCOPE` | No | empty | Exact sidecar app ID for an explicitly verified recovery safety scope; empty disables preserved starts. Requires bundled Python `dapr[workflow]==1.19.0`, actual official runtime 1.19.3 and a sidecar API token. |
+| `WF_ACCEPTED_START_HISTORY_RETAINED` | With scope | `false` | Exact `true` attests native history is not purged while accepted-start recovery is possible. Metadata retention is not native-history retention. |
+| `WF_ACCEPTED_START_WRITERS_CONTROLLED` | With scope | `false` | Exact `true` attests homogeneous compatible sidecars and no alternate unflagged writer, rerun or purge/recreation of accepted instances. Production recovery remains uncertified; see the [safety contract](../../../docs/developers/workflow-api.md#real-runtime-public-start-compatibility-gate). |
 
 Process bind:
 

@@ -23,6 +23,18 @@ from enum import Enum
 from typing import Any, Final, TypeAlias
 
 
+class AcceptedStartDisabledError(ValueError):
+    """Reject a preserved start before creation when its safety configuration is invalid.
+
+    This is a permanent configuration failure, not uncertain delivery or a
+    transport outage. Controllers must not turn it into a retryable failure.
+    """
+
+
+class AcceptedStartUnverifiableError(ValueError):
+    """Reject malformed retained runtime state without exposing backend payloads."""
+
+
 class RunStatus(Enum):
     """Run lifecycle status, mirroring :class:`dapr.ext.workflow.WorkflowStatus`.
 
@@ -86,8 +98,10 @@ WorkflowRef: TypeAlias = Callable[..., Any] | str
 class ScheduleWorkflowRequest:
     """Schedule work; preserved starts require a persisted execution ID and instance ID.
 
-    The execution ID identifies one accepted start across retries, including
-    after completion. It is not a request-local nonce or an authorization token.
+    The logical execution ID identifies one accepted start across retries,
+    including after completion. Dapr's native execution ID may differ. Strict
+    uniqueness prevents replacement but does not acknowledge an existing run.
+    This is not a request-local nonce or an authorization token.
     """
 
     workflow: WorkflowRef
@@ -100,10 +114,16 @@ class ScheduleWorkflowRequest:
 
 @dataclass(frozen=True)
 class GetRunStateRequest:
-    """Request payload for :meth:`WorkflowClient.get_workflow_state`."""
+    """Fetch state, optionally as evidence for accepted-start reconciliation.
+
+    Accepted-start reads use the public SDK transport without its unrestricted
+    error logging. RPC failures remain errors, not evidence that history is
+    absent. Ordinary reads retain the high-level SDK's existing semantics.
+    """
 
     instance_id: str
     fetch_payloads: bool = True
+    accepted_start: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,6 +160,7 @@ class RaiseRunEventRequest:
 
 __all__ = [
     "TERMINAL_STATUSES",
+    "AcceptedStartDisabledError",
     "GetRunStateRequest",
     "PauseRunRequest",
     "RaiseRunEventRequest",

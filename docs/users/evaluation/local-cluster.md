@@ -101,9 +101,44 @@ success. Follow the approved run cap and
 [safe recovery gate](../../developers/workflow-resume-subscriptions.md#controlled-failure-and-safe-recovery);
 receiver certification and unresolved repair acceptance remain separate.
 
+### Public-start retry safety blocker
+
+[#1071](https://github.com/toddysm/custos/issues/1071) confirms that the original
+Dapr 1.18.9 public scheduling handler does not preserve the accepted execution
+ID. Concurrent active retries are rejected; retrying a completed instance can
+replace its runtime history and execute work a second time. Sending the correct
+ID from the Python client is not sufficient.
+
+Keep the public-start opt-in disabled for production acceptance. After an
+uncertain start, preserve the original accepted snapshot, receipt, key and Dapr
+history for reconciliation; do not purge history, invent a new key, blindly
+resubmit, or convert every `ALREADY_EXISTS` response into success. A separate
+native proof now establishes strict no-replacement on official Dapr 1.19.3
+with bundled Python client 1.19.0. Receipt recovery additionally verifies the
+original workflow name, instance identity and complete accepted envelope through
+public retained-state readback before completing the existing receipt.
+The three `WF_ACCEPTED_START_*` safety settings stay empty/false in every
+shipped profile; this refuses initial preserved starts too, not only retries.
+Disabled or incompatible configuration returns a permanent conflict rather than
+a retryable outage. The settings require a homogeneous compatible app scope, retained
+native history and exclusive non-replacing writers; no production scope is
+certified. The owned disposable deployment-smoke overlay alone attests those
+conditions for its pinned `workflow-service` app; actual authenticated metadata
+is still checked on every start. Its active/completed duplicate probes require
+native `ALREADY_EXISTS`. Its separate lost-acknowledgement recovery assertion
+requires successful verified reconciliation; passing native duplicate refusal
+alone does not make that gate successful. Integrated/deployed acceptance and
+final recovery documentation remain tracked under
+[#1074](https://github.com/toddysm/custos/issues/1074), separately from the
+implemented reconciliation and disposable smoke evidence; neither certifies a
+production scope. The
+[native compatibility probe and upstream dependency](../../developers/workflow-api.md#real-runtime-public-start-compatibility-gate)
+document the bounded local reproducer; passing readiness or Helm tests alone
+does not clear this blocker or authorize another deployment.
+
 ## 1. Prerequisites
 
-The prerequisite installer and deployment smoke tests pin Dapr **1.18.9** with
+The prerequisite installer and deployment smoke tests pin Dapr **1.19.3** with
 mutual TLS enabled. Production caller authentication requires **1.18.6 or
 newer**; upgrade pre-existing older control planes and restart their sidecars
 before enabling the new Trigger mesh authentication. A control-plane upgrade

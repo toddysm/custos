@@ -1,4 +1,4 @@
-"""Async adapter around the synchronous ``dapr-ext-workflow`` SDK.
+"""Async adapter around the synchronous bundled Dapr Workflow SDK.
 
 The Dapr Workflow Python SDK exposes a synchronous client and runtime.
 Both make blocking gRPC calls to the Dapr sidecar, which is unacceptable
@@ -31,7 +31,11 @@ lowercase string names that surface in audit payloads).
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 from collections.abc import Callable
+from importlib.metadata import version
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import grpc
@@ -57,11 +61,20 @@ from dapr.ext.workflow import (
 from dapr.ext.workflow import (
     when_any as _dapr_when_any,
 )
-from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
-from dapr.ext.workflow._durabletask.internal.protos import CreateInstanceRequest
-from dapr.ext.workflow.util import getAddress
+from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient, new_orchestration_state
+from dapr.ext.workflow._durabletask.internal.protos import (
+    CreateInstanceRequest,
+    GetInstanceRequest,
+    GetInstanceResponse,
+)
+from dapr.ext.workflow.util import get_grpc_channel_options, getAddress
+from dapr.ext.workflow.workflow_state import WorkflowState
+from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
+from google.protobuf.descriptor import FieldDescriptor
 
 from custos_workflow.runtime._common import (
+    AcceptedStartDisabledError,
+    AcceptedStartUnverifiableError,
     GetRunStateRequest,
     PauseRunRequest,
     RaiseRunEventRequest,
@@ -82,7 +95,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime, timedelta
 
-    from dapr.ext.workflow.workflow_state import WorkflowState
     from grpc import _CallFuture
 
     from custos_workflow.clients.activity_runtime import ActivityRuntimeClient
@@ -448,10 +460,79 @@ class WorkflowRuntime:
 # ---------------------------------------------------------------------------
 
 _Response = TypeVar("_Response")
+_LOGGER = logging.getLogger(__name__)
+
+
+def _accepted_start_timeout() -> float:
+    """Bound accepted-start metadata and evidence reads to configured seconds or five seconds."""
+    try:
+        timeout = (
+            5.0
+            if settings.DAPR_API_TIMEOUT_SECONDS is None
+            else float(settings.DAPR_API_TIMEOUT_SECONDS)
+        )
+    except ValueError:
+        raise AcceptedStartDisabledError(
+            "accepted-start timeout must be finite and positive"
+        ) from None
+    if not isfinite(timeout) or timeout <= 0:
+        raise AcceptedStartDisabledError("accepted-start timeout must be finite and positive")
+    return timeout
+
+
+def _verify_accepted_start_capability(
+    endpoint: GrpcEndpoint, metadata: list[tuple[str, str]] | None
+) -> None:
+    """Fail closed before creation unless the scoped, retained-history contract holds.
+
+    The three operator assertions are necessary, not automatic certification:
+    the named app must have retained history, no alternate replacing writer or
+    purge path, and homogeneous official 1.19.3 sidecars. No profile enables
+    them by default. Check the actual authenticated target on every attempt;
+    old servers can silently ignore the new protobuf field. Invalid or disabled
+    configuration raises AcceptedStartDisabledError, not a transport failure.
+    Metadata reads use the configured SDK timeout or a five-second fallback.
+    """
+    scope = os.environ.get("WF_ACCEPTED_START_SCOPE", "")
+    if (
+        not scope
+        or not metadata
+        or os.environ.get("WF_ACCEPTED_START_HISTORY_RETAINED") != "true"
+        or os.environ.get("WF_ACCEPTED_START_WRITERS_CONTROLLED") != "true"
+    ):
+        raise AcceptedStartDisabledError(
+            "accepted starts require an explicitly verified safety scope"
+        )
+    field = CreateInstanceRequest.DESCRIPTOR.fields_by_name.get("enforceUniqueInstanceId")
+    if (
+        version("dapr") != "1.19.0"
+        or field is None
+        or field.number != 10
+        or field.type != FieldDescriptor.TYPE_BOOL
+    ):
+        raise AcceptedStartDisabledError("accepted starts require the bundled Dapr 1.19.0 protocol")
+    timeout = _accepted_start_timeout()
+    channel = (
+        grpc.secure_channel(endpoint.endpoint, grpc.ssl_channel_credentials())
+        if endpoint.tls
+        else grpc.insecure_channel(endpoint.endpoint)
+    )
+    with channel:
+        authenticated = grpc.intercept_channel(channel, DaprClientTimeoutInterceptor())
+        read: grpc.UnaryUnaryMultiCallable[GetMetadataRequest, GetMetadataResponse] = (
+            authenticated.unary_unary(
+                "/dapr.proto.runtime.v1.Dapr/GetMetadata",
+                request_serializer=GetMetadataRequest.SerializeToString,
+                response_deserializer=GetMetadataResponse.FromString,
+            )
+        )
+        actual = read(GetMetadataRequest(), metadata=tuple(metadata), timeout=timeout)
+    if actual.runtime_version != "1.19.3" or actual.id != scope:
+        raise AcceptedStartDisabledError("accepted-start target does not match the verified scope")
 
 
 class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
-    """Supply the persisted start identity missing from the pinned SDK's public API."""
+    """Send logical accepted identity and strict uniqueness through public StartInstance."""
 
     def __init__(self, execution_id: str) -> None:
         """Bind this short-lived scheduling channel to one accepted execution."""
@@ -463,10 +544,15 @@ class _StartExecutionId(grpc.UnaryUnaryClientInterceptor):
         client_call_details: grpc.ClientCallDetails,
         request: Any,
     ) -> _CallFuture[_Response]:
-        """Set the actual protobuf field, not the SDK's deprecated no-op reuse policy."""
+        """Set official protobuf fields, not the deprecated no-op reuse policy.
+
+        Dapr generates its own native execution ID. The supplied logical ID is
+        also in immutable input; equality with native identity is not promised.
+        """
         if not isinstance(request, CreateInstanceRequest):
             raise TypeError("preserved-start channel only accepts workflow creation")
         request.executionId.value = self.execution_id
+        request.enforceUniqueInstanceId = True
         return continuation(client_call_details, request)
 
 
@@ -490,13 +576,15 @@ class WorkflowClient:
         return self._client
 
     async def schedule_new_workflow(self, request: ScheduleWorkflowRequest) -> str:
-        """Schedule work, using Dapr's atomic same-execution retry for preserved starts.
+        """Schedule ordinary work unchanged, or a scoped strict-unique accepted start.
 
-        Preserved calls require an execution ID from the immutable accepted
-        snapshot. Dapr >=1.18.6 retains that execution on both active and terminal
-        retries while its history is retained. The pinned SDK drops reuse policy,
-        so its supported interceptor hook supplies the missing protobuf field.
-        The authenticated scheduling channel is closed even when the RPC fails.
+        Preserved starts require persisted identity, explicit history/writer
+        assertions and the verified runtime/client pair. ALREADY_EXISTS is
+        propagated, not acknowledged: accepted-envelope reconciliation is a
+        separate controller obligation. Authentication, TLS, SDK timeouts and
+        owned-channel cleanup apply to both metadata and creation. Disabled or
+        incompatible configuration raises AcceptedStartDisabledError before
+        creation; metadata transport failures retain their native RPC status.
         """
         if request.preserve_existing and (not request.instance_id or not request.execution_id):
             raise ValueError("preserved start requires instance and persisted execution IDs")
@@ -512,6 +600,7 @@ class WorkflowClient:
                     if settings.DAPR_API_TOKEN
                     else None
                 )
+                _verify_accepted_start_capability(endpoint, metadata)
                 client = TaskHubGrpcClient(
                     host_address=endpoint.endpoint,
                     secure_channel=endpoint.tls,
@@ -541,9 +630,71 @@ class WorkflowClient:
     async def get_workflow_state(self, request: GetRunStateRequest) -> RunState | None:
         """Fetch the current snapshot for ``request.instance_id``.
 
-        Returns ``None`` if Dapr has no record of the instance.
+        Accepted-start evidence uses the public SDK transport directly: only
+        an explicit absent-state response returns None, and RPC errors log only
+        a bounded status before propagating. This avoids high-level SDK logging
+        of raw backend details and text-based missing-instance detection.
+        Evidence reads have the same finite timeout as capability metadata.
+        Missing wire identity or undecodable retained state raises
+        AcceptedStartUnverifiableError. Returned state preserves the wire
+        instance ID so callers can reject a different instance.
+        Endpoint/TLS, authentication, message-size limits and owned-channel
+        cleanup are preserved. Ordinary reads are unchanged.
         """
+        if request.accepted_start:
 
+            def _read() -> RunState | None:
+                """Preserve retained wire identity without emitting SDK error details."""
+                timeout = _accepted_start_timeout()
+                endpoint = GrpcEndpoint(getAddress())
+                metadata = (
+                    [("dapr-api-token", settings.DAPR_API_TOKEN)]
+                    if settings.DAPR_API_TOKEN
+                    else None
+                )
+                options = get_grpc_channel_options()
+                channel = (
+                    grpc.secure_channel(
+                        endpoint.endpoint, grpc.ssl_channel_credentials(), options=options
+                    )
+                    if endpoint.tls
+                    else grpc.insecure_channel(endpoint.endpoint, options=options)
+                )
+                with channel:
+                    read: grpc.UnaryUnaryMultiCallable[GetInstanceRequest, GetInstanceResponse] = (
+                        channel.unary_unary(
+                            "/TaskHubSidecarService/GetInstance",
+                            request_serializer=GetInstanceRequest.SerializeToString,
+                            response_deserializer=GetInstanceResponse.FromString,
+                        )
+                    )
+                    try:
+                        response = read(
+                            GetInstanceRequest(
+                                instanceId=request.instance_id,
+                                getInputsAndOutputs=request.fetch_payloads,
+                            ),
+                            metadata=tuple(metadata) if metadata else None,
+                            timeout=timeout,
+                        )
+                    except grpc.RpcError as error:
+                        status = error.code().name if isinstance(error, grpc.Call) else "UNKNOWN"
+                        _LOGGER.warning("accepted-start state read failed: %s", status)
+                        raise
+                instance_id = response.workflowState.instanceId
+                if response.exists and not instance_id:
+                    raise AcceptedStartUnverifiableError(
+                        "retained runtime instance identity is missing"
+                    )
+                try:
+                    state = new_orchestration_state(instance_id, response)
+                    return _run_state_from_dapr(WorkflowState(state)) if state is not None else None
+                except ValueError:
+                    raise AcceptedStartUnverifiableError(
+                        "retained runtime state cannot be decoded"
+                    ) from None
+
+            return await asyncio.to_thread(_read)
         client = self._ensure_client()
         state = await asyncio.to_thread(
             client.get_workflow_state,

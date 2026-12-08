@@ -178,9 +178,10 @@ class RunInput:
             string when not supplied.
         delivery_protocol: Persisted execution contract. Version 1 preserves
             legacy behavior; version 2 drives scoped durable waits.
-        runtime_execution_id: Non-secret identity persisted once before a
-            durable start. Reused in Dapr creation retries, never regenerated
-            during recovery. Absent on older snapshots without retry protection.
+        runtime_execution_id: Non-secret logical accepted-start identity,
+            persisted once and never regenerated during recovery. It remains in
+            accepted runtime input; Dapr may assign a different native execution
+            ID. Absent on older snapshots without retry protection.
     """
 
     workspace_id: str

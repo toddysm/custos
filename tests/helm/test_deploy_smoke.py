@@ -982,6 +982,87 @@ def test_public_preparation_preserves_dsn_and_separates_credentials(
     ]
 
 
+def test_public_fixture_enables_only_its_matching_disposable_safety_scope() -> None:
+    """The owned overlay renders the actual app ID and both attestations, not profile defaults."""
+    documents = managed_render(public_execution=True)
+    deployment = next(
+        row
+        for row in documents
+        if row["kind"] == "Deployment"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    data = next(
+        row["data"]
+        for row in documents
+        if row["kind"] == "ConfigMap"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    assert (
+        data["WF_ACCEPTED_START_SCOPE"]
+        == deployment["spec"]["template"]["metadata"]["annotations"]["dapr.io/app-id"]
+    )
+    assert data["WF_ACCEPTED_START_HISTORY_RETAINED"] == "true"
+    assert data["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "true"
+    unconfigured = next(
+        row["data"]
+        for row in managed_render()
+        if row["kind"] == "ConfigMap"
+        and row["metadata"]["name"] == "custos-workflow-service"
+    )
+    assert unconfigured["WF_ACCEPTED_START_SCOPE"] == ""
+    assert unconfigured["WF_ACCEPTED_START_HISTORY_RETAINED"] == "false"
+    assert unconfigured["WF_ACCEPTED_START_WRITERS_CONTROLLED"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("deploymentId", "production"),
+        ("enabled", False),
+        ("executionBindingsBundle", "external-bundle"),
+    ],
+)
+def test_public_fixture_refuses_non_owned_safety_assertions(
+    key: str, value: Any
+) -> None:
+    """A general receiver configuration is not permission to attest history or writers."""
+    config = smoke.settings(TAG, "custos-system", ["10.96.0.1"], SIDECAR, HELPER)
+    config["global"]["receiverRuntime"][key] = value
+    with pytest.raises(ValueError, match="owned inline overlay"):
+        public.configure_public_execution(config)
+    assert "workflow-service" not in config
+
+
+@pytest.mark.parametrize("status", ["ALREADY_EXISTS", "UNAVAILABLE", "OK"])
+def test_strict_retry_requires_native_already_exists(status: str) -> None:
+    """Only native duplicate refusal is expected; transport failures and successful replacement fail."""
+
+    class NativeError(grpc.RpcError):
+        """Supply a native status without retaining error text."""
+
+        def code(self) -> grpc.StatusCode:
+            """Expose the actual rejection category used by the probe."""
+            return getattr(grpc.StatusCode, status)
+
+    async def retry() -> str:
+        """Model one wire result, not a workflow deduplication implementation."""
+        if status != "OK":
+            raise NativeError()
+        return "existing-instance"
+
+    pending = public.strict_start_retry(
+        "active-retry", "waiting", "existing-instance", retry()
+    )
+    if status == "ALREADY_EXISTS":
+        asyncio.run(pending)
+    elif status == "UNAVAILABLE":
+        with pytest.raises(NativeError):
+            asyncio.run(pending)
+    else:
+        with pytest.raises(RuntimeError, match="unexpectedly scheduled"):
+            asyncio.run(pending)
+
+
 @pytest.mark.parametrize("run_id", [None, "cancelled-root"])
 def test_public_workflow_client_inherits_only_public_policy_identity(
     monkeypatch: pytest.MonkeyPatch,
@@ -1871,7 +1952,8 @@ def test_runtime_diagnostic_excludes_payloads_and_failure_messages(
     client.close.assert_called_once_with()
     assert result["runtimeStatus"] == "FAILED"
     assert result["failureType"] == expected_type
-    assert result["historyCapability"] == "unsupported-client-api"
+    assert result["historyCapability"] == "available-not-queried"
+    client.get_workflow_history.assert_not_called()
     assert result["failureLocations"]["frames"] == [
         {"file": "worker.py", "line": 123, "function": "run"}
     ]
@@ -2471,8 +2553,12 @@ def test_recovery_exception_chain_has_a_measured_bound() -> None:
 
 @pytest.fixture
 def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    """Reject real installed-SDK starts on a loopback-only server; never create a workflow."""
+    """Attest an isolated capable scope, then reject actual starts without creating work."""
     from dapr.ext.workflow._durabletask.internal import protos as workflow_pb2
+    from dapr.proto.runtime.v1.metadata_pb2 import (
+        GetMetadataRequest,
+        GetMetadataResponse,
+    )
 
     calls: list[str] = []
 
@@ -2481,6 +2567,10 @@ def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         calls.append(request.instanceId)
         context.set_trailing_metadata((("private-token", public.FAILURE_MARKERS[0]),))
         context.abort(grpc.StatusCode.ALREADY_EXISTS, public.FAILURE_MARKERS[1])
+
+    def metadata(_request: Any, _context: grpc.ServicerContext) -> Any:
+        """Allow the new capability gate to reach the deliberately failing real RPC."""
+        return GetMetadataResponse(id="diagnostic-test-scope", runtime_version="1.19.3")
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         server = grpc.server(executor)
@@ -2496,6 +2586,16 @@ def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
                         ),
                     },
                 ),
+                grpc.method_handlers_generic_handler(
+                    "dapr.proto.runtime.v1.Dapr",
+                    {
+                        "GetMetadata": grpc.unary_unary_rpc_method_handler(
+                            metadata,
+                            request_deserializer=GetMetadataRequest.FromString,
+                            response_serializer=GetMetadataResponse.SerializeToString,
+                        ),
+                    },
+                ),
             )
         )
         port = server.add_insecure_port("127.0.0.1:0")
@@ -2503,6 +2603,9 @@ def failing_start_rpc(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         monkeypatch.setenv("DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
         monkeypatch.setenv("DAPR_API_TOKEN", public.FAILURE_MARKERS[0])
         monkeypatch.setenv("DAPR_API_TIMEOUT_SECONDS", "5")
+        monkeypatch.setenv("WF_ACCEPTED_START_SCOPE", "diagnostic-test-scope")
+        monkeypatch.setenv("WF_ACCEPTED_START_HISTORY_RETAINED", "true")
+        monkeypatch.setenv("WF_ACCEPTED_START_WRITERS_CONTROLLED", "true")
         server.start()
         try:
             yield calls
