@@ -193,7 +193,7 @@ alone, when deciding what to do:
 | Outcome | Operator action |
 |---|---|
 | `accepted_start_disabled` (409 conflict) | Correct the verified runtime/client/app scope or safety assertions before retrying; redelivery alone cannot fix disabled safety. |
-| `accepted_start_conflict` (409 conflict) | Preserve both safe evidence digests; investigate the mismatching identity/envelope. Never adopt the retained request or substitute a new key. |
+| `accepted_start_conflict` (409 conflict) | Record the fixed conflict detail, `runId` and any populated status fields; preserve the original snapshot/receipt for authorized reconciliation. The response contains no evidence digests. Never adopt the retained request or substitute a new key. |
 | `accepted_start_unverifiable` (409 conflict) | Preserve missing/malformed-state evidence; establish trustworthy retained input/history before considering any reconciliation. Do not acknowledge manually. |
 | `replay_unsafe` (409 conflict) | Stop automatic replay of legacy/malformed/missing snapshots. There is no supported automatic identity backfill. |
 | Runtime/readback transport unavailability (retryable) | Restore the authenticated dependency and retry only the same accepted request, while retention/writer guarantees still hold. Leave the receipt pending. |
@@ -213,7 +213,10 @@ authentication. Disabling creation is not cancellation of running workflows.
 Runtime/application history compatibility must be established separately before
 resuming existing work after downgrade. Unknown history or mixed writers requires
 operator reconciliation, not automatic replay. This procedure grants no additional
-smoke/deployment runs and does not complete #1053, #1018 or #988.
+smoke/deployment runs and does not complete
+[#1053](https://github.com/toddysm/custos/issues/1053),
+[#1018](https://github.com/toddysm/custos/issues/1018) or
+[#988](https://github.com/toddysm/custos/issues/988).
 
 ## 1. Prerequisites
 
