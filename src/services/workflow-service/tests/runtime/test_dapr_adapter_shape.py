@@ -10,7 +10,7 @@ exercise three guarantees:
    :class:`dapr.ext.workflow.DaprWorkflowClient` with the expected
    args, and return whatever the SDK returns (transformed to a
    :class:`RunState` for :meth:`get_workflow_state`). Accepted starts
-   and their evidence reads instead use the bundled public TaskHub client.
+   and their evidence reads instead use the bundled public TaskHub protocol.
 3. Every :class:`WorkflowRuntime` method delegates to the underlying
    :class:`dapr.ext.workflow.WorkflowRuntime` and respects the
    idempotent start / shutdown contract.
@@ -33,9 +33,9 @@ import grpc
 import pytest
 from dapr.conf import settings
 from dapr.ext.workflow import WorkflowStatus
-from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
 from dapr.ext.workflow._durabletask.internal import protos as workflow_pb
 from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
+from google.protobuf.json_format import ParseDict
 
 from custos_workflow.runtime import (
     GetRunStateRequest,
@@ -49,7 +49,10 @@ from custos_workflow.runtime import (
     WorkflowRuntime,
 )
 from custos_workflow.runtime import dapr as transport
-from custos_workflow.runtime._common import AcceptedStartDisabledError
+from custos_workflow.runtime._common import (
+    AcceptedStartDisabledError,
+    AcceptedStartUnverifiableError,
+)
 from custos_workflow.runtime.dapr import dapr_status_to_run_status
 
 # ---------------------------------------------------------------------------
@@ -141,12 +144,14 @@ async def test_get_workflow_state_returns_none_when_sdk_returns_none() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "exists"),
+    ("status", "exists", "unknown", "timeout"),
     [
-        (None, True),
-        (None, False),
-        (grpc.StatusCode.UNAVAILABLE, False),
-        (grpc.StatusCode.NOT_FOUND, False),
+        (None, True, False, "0.5"),
+        (None, False, False, "0.5"),
+        (grpc.StatusCode.UNAVAILABLE, False, False, "0.5"),
+        (grpc.StatusCode.NOT_FOUND, False, False, "0.5"),
+        (None, True, True, "0.5"),
+        (None, True, False, None),
     ],
 )
 async def test_accepted_read_uses_actual_sdk_without_private_error_output(
@@ -155,23 +160,27 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
     capfd: pytest.CaptureFixture[str],
     status: grpc.StatusCode | None,
     exists: bool,
+    unknown: bool,
+    timeout: str | None,
 ) -> None:
     """Preserve authenticated SDK reads/deadlines/cleanup without logging private details."""
     private = "synthetic-private-read-detail"
-    closed: list[TaskHubGrpcClient] = []
-    real_close = TaskHubGrpcClient.close
+    channels: list[grpc.Channel] = []
+    real_channel = grpc.insecure_channel
 
-    def close(reader: TaskHubGrpcClient) -> None:
-        """Observe actual owned-channel teardown without replacing it."""
-        closed.append(reader)
-        real_close(reader)
+    def open_channel(target: str, **kwargs: Any) -> grpc.Channel:
+        """Retain the real owned channel to verify teardown after every outcome."""
+        channel = real_channel(target, **kwargs)
+        channels.append(channel)
+        return channel
 
     def read(request: Any, context: grpc.ServicerContext) -> Any:
         """Return real SDK state or fail with private backend text on the wire."""
         assert request.instanceId == "accepted-run" and request.getInputsAndOutputs
         assert ("dapr-api-token", "synthetic-read-token") in context.invocation_metadata()
         remaining = context.time_remaining()
-        assert remaining is not None and 0 < remaining <= 0.55
+        expected = 5.0 if timeout is None else float(timeout)
+        assert remaining is not None and 0 < remaining <= expected + 0.05
         if status is not None:
             detail = private + (
                 " no such instance exists" if status == grpc.StatusCode.NOT_FOUND else ""
@@ -181,10 +190,12 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
         if exists:
             response.workflowState.name = "workflow"
             response.workflowState.workflowStatus = workflow_pb.ORCHESTRATION_STATUS_RUNNING
+            if unknown:
+                ParseDict({"workflowStatus": 999}, response.workflowState)
             response.workflowState.input.value = '{"accepted":true}'
         return response
 
-    monkeypatch.setattr(TaskHubGrpcClient, "close", close)
+    monkeypatch.setattr(grpc, "insecure_channel", open_channel)
     caplog.set_level("WARNING")
     with ThreadPoolExecutor(max_workers=1) as executor:
         server = grpc.server(executor)
@@ -206,7 +217,7 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
         assert port
         monkeypatch.setattr(settings, "DAPR_GRPC_ENDPOINT", f"127.0.0.1:{port}?tls=false")
         monkeypatch.setattr(settings, "DAPR_API_TOKEN", "synthetic-read-token")
-        monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", "0.5")
+        monkeypatch.setattr(settings, "DAPR_API_TIMEOUT_SECONDS", timeout)
         server.start()
         client = WorkflowClient()
         try:
@@ -216,6 +227,9 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
                     await client.get_workflow_state(request)
                 assert isinstance(failed.value, grpc.Call) and failed.value.code() == status
                 assert f"accepted-start state read failed: {status.name}" in caplog.text
+            elif unknown:
+                with pytest.raises(AcceptedStartUnverifiableError, match="cannot be decoded"):
+                    await client.get_workflow_state(request)
             else:
                 state = await client.get_workflow_state(request)
                 if exists:
@@ -226,7 +240,12 @@ async def test_accepted_read_uses_actual_sdk_without_private_error_output(
         finally:
             await client.aclose()
             server.stop(0).wait(timeout=5)
-    assert len(closed) == 1
+    assert len(channels) == 1
+    closed_read: grpc.UnaryUnaryMultiCallable[bytes, bytes] = channels[0].unary_unary(
+        "/TaskHubSidecarService/GetInstance"
+    )
+    with pytest.raises(ValueError, match="closed"):
+        closed_read(b"", timeout=0.1)
     captured = capfd.readouterr()
     assert private not in caplog.text + captured.out + captured.err
 

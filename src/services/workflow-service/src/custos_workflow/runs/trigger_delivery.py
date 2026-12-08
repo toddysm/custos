@@ -60,6 +60,7 @@ from custos_workflow.runtime._common import (
 )
 from custos_workflow.runtime._common import (
     AcceptedStartDisabledError,
+    AcceptedStartUnverifiableError,
     GetRunStateRequest,
     RaiseRunEventRequest,
     ScheduleWorkflowRequest,
@@ -324,9 +325,17 @@ class TriggerDeliveryController:
         Native read failures use status-only diagnostics and propagate to the
         existing retryable transport mapping.
         """
-        state = await self.runtime.get_workflow_state(
-            GetRunStateRequest(instance_id=saved.run_id, fetch_payloads=True, accepted_start=True)
-        )
+        try:
+            state = await self.runtime.get_workflow_state(
+                GetRunStateRequest(
+                    instance_id=saved.run_id, fetch_payloads=True, accepted_start=True
+                )
+            )
+        except AcceptedStartUnverifiableError:
+            raise RunStateConflictError(
+                "accepted_start_unverifiable: retained runtime state is malformed",
+                run_id=saved.run_id,
+            ) from None
         if (
             state is None
             or state.status is RuntimeRunStatus.UNKNOWN

@@ -182,7 +182,10 @@ or transport failures during readback, remain retryable unavailability; they
 never acknowledge acceptance. Reconciliation reads use the public SDK transport
 without its high-level raw-error logging or text-based missing-instance detection.
 Only bounded RPC status diagnostics are logged; authentication, configured
-deadlines and owned-channel cleanup remain in effect. A malformed **saved**
+deadlines and owned-channel cleanup remain in effect. An unknown native status
+that the SDK cannot decode is unverifiable, leaves the receipt pending and
+releases the claim. Evidence reads use the same finite timeout as metadata reads,
+including the five-second fallback when unset. A malformed **saved**
 snapshot is rejected before
 scheduling with permanent `409 replay_unsafe: accepted start payload is malformed`,
 distinct from retained-evidence failures and legacy missing identity. It requires
@@ -205,7 +208,8 @@ releases its claim and exposes a permanent `workflow.run_state_conflict` (409)
 with an `accepted_start_disabled` detail rather than inviting endless redelivery.
 Actual metadata transport failures remain retryable runtime unavailability.
 Discovery and creation preserve endpoint/TLS selection, authentication and
-owned-channel cleanup. Metadata uses `DAPR_API_TIMEOUT_SECONDS` when set (numeric,
+owned-channel cleanup. Metadata and reconciliation reads use
+`DAPR_API_TIMEOUT_SECONDS` when set (numeric,
 finite and positive, without a unit suffix), otherwise a five-second deadline;
 invalid text is also a permanent disabled-start error. Ordinary scheduling retains
 its existing SDK timeout behavior. Ordinary non-preserved scheduling remains unchanged.

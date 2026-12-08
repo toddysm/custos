@@ -61,8 +61,12 @@ from dapr.ext.workflow import (
 from dapr.ext.workflow import (
     when_any as _dapr_when_any,
 )
-from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient
-from dapr.ext.workflow._durabletask.internal.protos import CreateInstanceRequest
+from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient, new_orchestration_state
+from dapr.ext.workflow._durabletask.internal.protos import (
+    CreateInstanceRequest,
+    GetInstanceRequest,
+    GetInstanceResponse,
+)
 from dapr.ext.workflow.util import get_grpc_channel_options, getAddress
 from dapr.ext.workflow.workflow_state import WorkflowState
 from dapr.proto.runtime.v1.metadata_pb2 import GetMetadataRequest, GetMetadataResponse
@@ -70,6 +74,7 @@ from google.protobuf.descriptor import FieldDescriptor
 
 from custos_workflow.runtime._common import (
     AcceptedStartDisabledError,
+    AcceptedStartUnverifiableError,
     GetRunStateRequest,
     PauseRunRequest,
     RaiseRunEventRequest,
@@ -458,6 +463,23 @@ _Response = TypeVar("_Response")
 _LOGGER = logging.getLogger(__name__)
 
 
+def _accepted_start_timeout() -> float:
+    """Bound accepted-start metadata and evidence reads to configured seconds or five seconds."""
+    try:
+        timeout = (
+            5.0
+            if settings.DAPR_API_TIMEOUT_SECONDS is None
+            else float(settings.DAPR_API_TIMEOUT_SECONDS)
+        )
+    except ValueError:
+        raise AcceptedStartDisabledError(
+            "accepted-start timeout must be finite and positive"
+        ) from None
+    if not isfinite(timeout) or timeout <= 0:
+        raise AcceptedStartDisabledError("accepted-start timeout must be finite and positive")
+    return timeout
+
+
 def _verify_accepted_start_capability(
     endpoint: GrpcEndpoint, metadata: list[tuple[str, str]] | None
 ) -> None:
@@ -489,20 +511,7 @@ def _verify_accepted_start_capability(
         or field.type != FieldDescriptor.TYPE_BOOL
     ):
         raise AcceptedStartDisabledError("accepted starts require the bundled Dapr 1.19.0 protocol")
-    try:
-        timeout = (
-            5.0
-            if settings.DAPR_API_TIMEOUT_SECONDS is None
-            else float(settings.DAPR_API_TIMEOUT_SECONDS)
-        )
-    except ValueError:
-        raise AcceptedStartDisabledError(
-            "accepted-start metadata timeout must be finite and positive"
-        ) from None
-    if not isfinite(timeout) or timeout <= 0:
-        raise AcceptedStartDisabledError(
-            "accepted-start metadata timeout must be finite and positive"
-        )
+    timeout = _accepted_start_timeout()
     channel = (
         grpc.secure_channel(endpoint.endpoint, grpc.ssl_channel_credentials())
         if endpoint.tls
@@ -625,35 +634,58 @@ class WorkflowClient:
         an explicit absent-state response returns None, and RPC errors log only
         a bounded status before propagating. This avoids high-level SDK logging
         of raw backend details and text-based missing-instance detection.
-        Endpoint/TLS, authentication, configured deadlines, message-size limits
-        and owned-channel cleanup are preserved. Ordinary reads are unchanged.
+        Evidence reads have the same finite timeout as capability metadata.
+        Undecodable retained state raises AcceptedStartUnverifiableError.
+        Endpoint/TLS, authentication, message-size limits and owned-channel
+        cleanup are preserved. Ordinary reads are unchanged.
         """
         if request.accepted_start:
 
             def _read() -> RunState | None:
                 """Read retained evidence off-loop without emitting SDK error details."""
+                timeout = _accepted_start_timeout()
                 endpoint = GrpcEndpoint(getAddress())
                 metadata = (
                     [("dapr-api-token", settings.DAPR_API_TOKEN)]
                     if settings.DAPR_API_TOKEN
                     else None
                 )
-                with TaskHubGrpcClient(
-                    host_address=endpoint.endpoint,
-                    secure_channel=endpoint.tls,
-                    metadata=metadata,
-                    interceptors=[DaprClientTimeoutInterceptor()],
-                    channel_options=get_grpc_channel_options(),
-                ) as reader:
+                options = get_grpc_channel_options()
+                channel = (
+                    grpc.secure_channel(
+                        endpoint.endpoint, grpc.ssl_channel_credentials(), options=options
+                    )
+                    if endpoint.tls
+                    else grpc.insecure_channel(endpoint.endpoint, options=options)
+                )
+                with channel:
+                    read: grpc.UnaryUnaryMultiCallable[GetInstanceRequest, GetInstanceResponse] = (
+                        channel.unary_unary(
+                            "/TaskHubSidecarService/GetInstance",
+                            request_serializer=GetInstanceRequest.SerializeToString,
+                            response_deserializer=GetInstanceResponse.FromString,
+                        )
+                    )
                     try:
-                        state = reader.get_orchestration_state(
-                            request.instance_id, fetch_payloads=request.fetch_payloads
+                        response = read(
+                            GetInstanceRequest(
+                                instanceId=request.instance_id,
+                                getInputsAndOutputs=request.fetch_payloads,
+                            ),
+                            metadata=tuple(metadata) if metadata else None,
+                            timeout=timeout,
                         )
                     except grpc.RpcError as error:
                         status = error.code().name if isinstance(error, grpc.Call) else "UNKNOWN"
                         _LOGGER.warning("accepted-start state read failed: %s", status)
                         raise
-                return _run_state_from_dapr(WorkflowState(state)) if state is not None else None
+                try:
+                    state = new_orchestration_state(request.instance_id, response)
+                    return _run_state_from_dapr(WorkflowState(state)) if state is not None else None
+                except ValueError:
+                    raise AcceptedStartUnverifiableError(
+                        "retained runtime state cannot be decoded"
+                    ) from None
 
             return await asyncio.to_thread(_read)
         client = self._ensure_client()

@@ -53,6 +53,7 @@ from custos_workflow.runs.store import InProcessRunStore
 from custos_workflow.runs.trigger_delivery import TriggerDeliveryController
 from custos_workflow.runtime._common import (
     AcceptedStartDisabledError,
+    AcceptedStartUnverifiableError,
     GetRunStateRequest,
     RaiseRunEventRequest,
     RunStatus,
@@ -516,6 +517,7 @@ async def test_start_ack_loss_recovers_original_runtime_and_snapshot(
         ("missing-state", "unverifiable"),
         ("missing-payload", "unverifiable"),
         ("unknown-status", "unverifiable"),
+        ("undecodable-state", "unverifiable"),
     ],
 )
 async def test_duplicate_requires_complete_retained_accepted_envelope(
@@ -591,6 +593,8 @@ async def test_duplicate_requires_complete_retained_accepted_envelope(
         fresh = FakeWorkflowClient(runtime=runtime)
         duplicate = AsyncMock(side_effect=RuntimeRpcError(grpc.StatusCode.ALREADY_EXISTS))
         readback = AsyncMock(return_value=None if difference == "missing-state" else state)
+        if difference == "undecodable-state":
+            readback.side_effect = AcceptedStartUnverifiableError("do-not-log")
         monkeypatch.setattr(fresh, "schedule_new_workflow", duplicate)
         monkeypatch.setattr(fresh, "get_workflow_state", readback)
         metadata, provider = harness.restart()

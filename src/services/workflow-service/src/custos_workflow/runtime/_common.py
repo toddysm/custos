@@ -31,6 +31,10 @@ class AcceptedStartDisabledError(ValueError):
     """
 
 
+class AcceptedStartUnverifiableError(ValueError):
+    """Reject malformed retained runtime state without exposing backend payloads."""
+
+
 class RunStatus(Enum):
     """Run lifecycle status, mirroring :class:`dapr.ext.workflow.WorkflowStatus`.
 
