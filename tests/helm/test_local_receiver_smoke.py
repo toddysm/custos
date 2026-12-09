@@ -22,6 +22,16 @@ SHA = "a" * 40
 TOKEN = "a" * 12
 
 
+@pytest.fixture
+def isolated_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model the runner prerequisite without depending on pytest's host interpreter being a venv."""
+    monkeypatch.setitem(
+        local.preflight.__globals__,
+        "sys",
+        SimpleNamespace(prefix="/synthetic/venv", base_prefix="/synthetic/python"),
+    )
+
+
 def baseline() -> dict[str, Any]:
     """Build complete synthetic phase claims to test the parser, not deployed success."""
     phases = []
@@ -105,6 +115,7 @@ def test_replay_uses_the_reviewed_workflow_instead_of_duplicated_setup() -> None
 
 def test_preflight_refuses_a_remote_engine_before_running_container_commands(
     monkeypatch: pytest.MonkeyPatch,
+    isolated_python: None,
 ) -> None:
     """A user's remote Docker context must not turn a local-only request into a remote deployment."""
     command = Mock()
@@ -116,6 +127,7 @@ def test_preflight_refuses_a_remote_engine_before_running_container_commands(
 
 def test_docker_context_cannot_override_a_safe_host_with_a_remote_engine(
     monkeypatch: pytest.MonkeyPatch,
+    isolated_python: None,
 ) -> None:
     """Resolve Docker's context precedence before freezing all child processes to a local socket."""
     command = Mock(return_value="ssh://synthetic.invalid")
@@ -129,6 +141,7 @@ def test_docker_context_cannot_override_a_safe_host_with_a_remote_engine(
 
 def test_preflight_freezes_the_validated_local_endpoint(
     monkeypatch: pytest.MonkeyPatch,
+    isolated_python: None,
 ) -> None:
     """Later Docker/kind commands must use the endpoint inspected despite conflicting inherited flags."""
     command = Mock(
