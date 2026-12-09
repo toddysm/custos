@@ -625,7 +625,8 @@ def exercise_webhook(gateway: Gateway, *, rotating: bool) -> list[str]:
 
     Rotation uses a fresh runner-updated Kubernetes Secret, while both clients
     retain the old upstream key. The other tenant has the same instance ID and
-    a different actual secret, not an absent-instance denial.
+    a different actual secret, not an absent-instance denial. Completion polling
+    and redelivery must preserve the prior runs plus the single verified effect.
     """
     initial_key = os.environ["CUSTOS_WEBHOOK_KEY"]
     key = os.environ["CUSTOS_ROTATED_WEBHOOK_KEY"] if rotating else initial_key
@@ -670,7 +671,9 @@ def exercise_webhook(gateway: Gateway, *, rotating: bool) -> list[str]:
         time.sleep(1)
     else:
         raise CertificationFailure("webhook: no workflow effect before deadline")
-    stable = {row["runId"] for row in gateway.runs(WEBHOOK_WORKFLOW)}
+    stable = before | {new[0]["runId"]}
+    if {row["runId"] for row in gateway.runs(WEBHOOK_WORKFLOW)} != stable:
+        raise CertificationFailure("webhook: unexpected workflow effect count")
     if gateway.webhook(batch, key) != {"accepted": 2, "rejected": 4}:
         raise CertificationFailure("webhook: incorrect redelivery accounting")
     deadline = time.monotonic() + 10

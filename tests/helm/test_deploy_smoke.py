@@ -3483,6 +3483,52 @@ def test_receiver_evidence_cannot_promote_partial_or_mismatched_execution(
         receivers.run_client("synthetic:tested", "10.244.0.12", phase="exercise")
 
 
+@pytest.mark.parametrize("rotating", [False, True])
+@pytest.mark.parametrize("extra_during_completion", [False, True])
+def test_webhook_completion_keeps_the_single_verified_effect_set(
+    monkeypatch: pytest.MonkeyPatch,
+    rotating: bool,
+    extra_during_completion: bool,
+) -> None:
+    """Polling completion cannot absorb another effect into the redelivery baseline."""
+    monkeypatch.setenv("CUSTOS_WEBHOOK_KEY", "synthetic-initial")
+    monkeypatch.setenv("CUSTOS_ROTATED_WEBHOOK_KEY", "synthetic-rotated")
+    monkeypatch.setenv("CUSTOS_WAIT_RUN_ID", "synthetic-wait")
+    gateway = Mock()
+    gateway.phase = "rotation" if rotating else "exercise"
+    gateway.webhook.return_value = {"accepted": 2, "rejected": 4}
+    before = [{"runId": "synthetic-previous"}]
+    verified = [*before, {"runId": "synthetic-start"}]
+    after_completion = (
+        [*verified, {"runId": "synthetic-extra"}]
+        if extra_during_completion
+        else verified
+    )
+    gateway.runs.side_effect = [
+        before,
+        verified,
+        after_completion,
+        after_completion,
+    ]
+    monkeypatch.setitem(
+        receivers.exercise_webhook.__globals__,
+        "time",
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 0, 11]), sleep=Mock()),
+    )
+    if extra_during_completion:
+        with pytest.raises(
+            receivers.CertificationFailure, match="unexpected workflow effect count"
+        ):
+            receivers.exercise_webhook(gateway, rotating=rotating)
+        assert gateway.webhook.call_count == 3
+    else:
+        assert receivers.exercise_webhook(gateway, rotating=rotating)
+        assert gateway.webhook.call_count == 4
+    assert [call.args[0] for call in gateway.wait_terminal.call_args_list] == (
+        ["synthetic-start"] if rotating else ["synthetic-start", "synthetic-wait"]
+    )
+
+
 def test_vendor_public_effect_deadline_does_not_accept_a_producer_acknowledgement(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
