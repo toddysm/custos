@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import grpc
@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 smoke = SimpleNamespace(**runpy.run_path(str(ROOT / "tests/helm/smoke/runtime.py")))
 public = SimpleNamespace(
     **runpy.run_path(str(ROOT / "tests/helm/smoke/public_workflow.py"))
+)
+receivers = SimpleNamespace(
+    **runpy.run_path(str(ROOT / "tests/helm/smoke/receivers.py"))
 )
 TAG = "a" * 40
 SIDECAR = "localhost:5001/smoke-sidecar@sha256:" + "b" * 64
@@ -3130,3 +3133,548 @@ def test_controlled_proof_keeps_public_projection_separate_and_uses_distinct_job
         jobs[0]["spec"]["template"]["spec"]["containers"][0]["command"][-1]
         == "failure-client"
     )
+
+
+@pytest.mark.parametrize(
+    "waiting,delivery_mode", [(False, "push"), (True, "push"), (True, "pull")]
+)
+def test_receiver_certification_definitions_use_actual_workflow_contracts(
+    waiting: bool,
+    delivery_mode: Literal["push", "pull"],
+) -> None:
+    """Synthetic start/wait definitions must pass the real compiler, not just JSON construction."""
+    from datetime import UTC, datetime
+
+    from custos_workflow.bindings.registry import InMemoryActivityTypeRegistry
+    from custos_workflow.compiler import RunMeta, compile
+    from custos_workflow.document import WorkflowDocument
+
+    document = WorkflowDocument.model_validate(
+        receivers.workflow_document(waiting=waiting, delivery_mode=delivery_mode)
+    )
+    graph = compile(
+        document,
+        RunMeta(
+            workspace_id=receivers.WORKSPACE,
+            workflow_version_id="synthetic",
+            workflow_name=document.metadata.name,
+            workflow_version_label="1",
+            started_at_default=datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+        InMemoryActivityTypeRegistry({}),
+    )
+    assert graph.topological_order == (
+        ("await-source", "effect") if waiting else ("effect",)
+    )
+
+
+def test_receiver_client_cannot_access_backend_secrets_or_kubernetes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only one workspace token and upstream test keys are projected, never backend credentials."""
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    job = receivers.client_job("synthetic:tested", "10.244.0.12")
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert pod["automountServiceAccountToken"] is False
+    assert "serviceAccountName" not in pod
+    projected = [
+        row["valueFrom"]["secretKeyRef"]
+        for row in container["env"]
+        if "valueFrom" in row
+    ]
+    assert {(row["name"], row["key"]) for row in projected} == {
+        (receivers.OPERATOR_SECRET, key)
+        for key in ("token", "webhook-key", "rotated-webhook-key")
+    }
+    assert "envFrom" not in container
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert pod["volumes"] == [
+        {"name": "script", "configMap": {"name": "receiver-certification-script"}}
+    ]
+
+
+def test_receiver_client_refuses_a_successful_job_without_effect_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Job completion alone is never reported as receiver-to-Workflow certification."""
+    import sys
+
+    monkeypatch.setenv("NS", "synthetic")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    monkeypatch.setenv("IMAGE_PREFIX", "synthetic")
+    monkeypatch.setitem(
+        sys.modules,
+        "runtime",
+        SimpleNamespace(
+            command=Mock(
+                side_effect=[
+                    "created",
+                    json.dumps({"status": {"succeeded": 1}}),
+                    "no evidence",
+                ]
+            )
+        ),
+    )
+    with pytest.raises(
+        receivers.CertificationFailure, match="no certification claimed"
+    ):
+        receivers.run_client("synthetic:tested", "10.244.0.12", phase="exercise")
+
+
+@pytest.mark.parametrize("outcome", ["reachable", "refused", "dns-failure"])
+def test_receiver_isolation_does_not_confuse_unavailability_with_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """An absent listener, bad address or successful TCP session cannot certify policy denial."""
+    connect = Mock()
+    if outcome == "reachable":
+        connect.return_value = MagicMock()
+    elif outcome == "refused":
+        connect.side_effect = ConnectionRefusedError()
+    else:
+        import socket
+
+        connect.side_effect = socket.gaierror()
+    monkeypatch.setattr("socket.create_connection", connect)
+    with pytest.raises(receivers.CertificationFailure, match="network-policy"):
+        receivers.check_network_isolation("10.244.0.12")
+
+
+def test_receiver_isolation_requires_every_backend_port_to_be_filtered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One filtered connection cannot hide an exposed app or Dapr listener."""
+    connect = Mock(side_effect=[TimeoutError(), MagicMock()])
+    monkeypatch.setattr("socket.create_connection", connect)
+    with pytest.raises(receivers.CertificationFailure, match="3500 is reachable"):
+        receivers.check_network_isolation("10.244.0.12")
+    connect.side_effect = TimeoutError()
+    connect.reset_mock()
+    receivers.check_network_isolation("10.244.0.12")
+    assert connect.call_count == 4
+
+
+def test_receiver_webhook_signs_the_exact_anonymous_request_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Public upstream signatures must cover transmitted JSON without leaking the operator token."""
+    import hashlib
+    import hmac
+
+    monkeypatch.setenv("CUSTOS_TEST_TOKEN", "synthetic-operator")
+    monkeypatch.setenv("CUSTOS_GATEWAY_URL", "http://custos-api-gateway:8080")
+    monkeypatch.setenv("CUSTOS_TEST_PHASE", "exercise")
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.status = 200
+    response.read.return_value = b'{"accepted": 1, "rejected": 0}'
+    send = Mock(return_value=response)
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    gateway = receivers.Gateway()
+    gateway.webhook(
+        [{"eventId": "synthetic", "value": "quoted \\"}], "synthetic-upstream"
+    )
+    request = send.call_args.args[0]
+    headers = {key.lower(): value for key, value in request.header_items()}
+    assert "authorization" not in headers
+    assert (
+        headers["x-custos-signature"]
+        == "sha256="
+        + hmac.new(
+            b"synthetic-upstream",
+            request.data,
+            hashlib.sha256,
+        ).hexdigest()
+    )
+
+
+def test_receiver_http_failure_records_only_a_closed_problem_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep enough evidence to classify a real 503 without leaking upstream detail fields."""
+    import io
+    import urllib.error
+    from email.message import Message
+
+    monkeypatch.setenv("CUSTOS_TEST_TOKEN", "synthetic-operator")
+    monkeypatch.setenv("CUSTOS_GATEWAY_URL", "http://custos-api-gateway:8080")
+    monkeypatch.setenv("CUSTOS_TEST_PHASE", "exercise")
+    failure = urllib.error.HTTPError(
+        "http://custos-api-gateway:8080/synthetic",
+        503,
+        "unavailable",
+        Message(),
+        io.BytesIO(
+            b'{"code":"trigger.dispatch_unavailable","detail":"sensitive-upstream"}'
+        ),
+    )
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=failure))
+    with pytest.raises(receivers.CertificationFailure) as caught:
+        receivers.Gateway().request("POST", "/synthetic", {})
+    assert (
+        str(caught.value) == "POST /synthetic: HTTP 503 (trigger.dispatch_unavailable)"
+    )
+    assert "sensitive-upstream" not in str(caught.value)
+    assert failure.closed
+
+
+def test_receiver_effect_reads_page_past_the_first_workflow_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A redelivery or missing deep-page run must not disappear behind the public page boundary."""
+    from urllib.parse import parse_qs, urlsplit
+
+    monkeypatch.setenv("CUSTOS_TEST_TOKEN", "synthetic-operator")
+    monkeypatch.setenv("CUSTOS_GATEWAY_URL", "http://custos-api-gateway:8080")
+    monkeypatch.setenv("CUSTOS_TEST_PHASE", "exercise")
+    gateway = receivers.Gateway()
+    request = Mock(
+        side_effect=[
+            {"items": [{"runId": "first"}], "nextCursor": "cursor+with/slash"},
+            {"items": [{"runId": "second"}], "nextCursor": None},
+        ]
+    )
+    monkeypatch.setattr(gateway, "request", request)
+    assert [row["runId"] for row in gateway.runs("synthetic")] == ["first", "second"]
+    query = parse_qs(urlsplit(request.call_args.args[1]).query)
+    assert query == {
+        "cursor": ["cursor+with/slash"],
+        "workflowVersionId": [receivers.WORKSPACE + "/synthetic@1"],
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fullReceiverCertification": True},
+        {"completedScenarios": []},
+        {"sha": "b" * 40},
+        {"phase": "rotation"},
+    ],
+)
+def test_receiver_evidence_cannot_promote_partial_or_mismatched_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, Any],
+) -> None:
+    """A completed Job is insufficient if its report overclaims scope or names a different run."""
+    import sys
+
+    monkeypatch.setenv("NS", "synthetic")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    report = {
+        "sha": TAG,
+        "phase": "exercise",
+        "fullReceiverCertification": False,
+        "completedScenarios": ["synthetic-completed-scenario"],
+        "elapsedSeconds": 1,
+        **overrides,
+    }
+    monkeypatch.setitem(
+        sys.modules,
+        "runtime",
+        SimpleNamespace(
+            command=Mock(
+                side_effect=[
+                    "created",
+                    json.dumps({"status": {"succeeded": 1}}),
+                    receivers.REPORT_PREFIX + json.dumps(report),
+                ]
+            )
+        ),
+    )
+    with pytest.raises(receivers.CertificationFailure, match="receiver evidence"):
+        receivers.run_client("synthetic:tested", "10.244.0.12", phase="exercise")
+
+
+def test_vendor_public_effect_deadline_does_not_accept_a_producer_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No effect report is emitted when a real-producer phase is followed by no Workflow start."""
+    monkeypatch.setenv("CUSTOS_WAIT_RUN_ID", "synthetic-wait")
+    gateway = Mock()
+    gateway.runs.return_value = []
+    monkeypatch.setitem(
+        receivers.exercise_vendor.__globals__,
+        "Gateway",
+        Mock(return_value=gateway),
+    )
+    monkeypatch.setitem(
+        receivers.exercise_vendor.__globals__,
+        "time",
+        SimpleNamespace(
+            monotonic=Mock(side_effect=[0, 0, 0, 181]),
+            sleep=Mock(),
+        ),
+    )
+    with pytest.raises(receivers.CertificationFailure, match="no workflow effect"):
+        receivers.exercise_vendor(redelivery=False)
+    gateway.wait_terminal.assert_not_called()
+    assert receivers.REPORT_PREFIX not in capsys.readouterr().out
+
+
+def test_pull_effect_report_requires_the_real_resume_to_complete(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Acknowledged unpause and polling cannot certify a wait that failed to resume."""
+    monkeypatch.setenv("CUSTOS_WAIT_RUN_ID", "synthetic-pull-wait")
+    gateway = Mock()
+    gateway.wait_terminal.side_effect = receivers.CertificationFailure(
+        "synthetic resume failed"
+    )
+    monkeypatch.setitem(
+        receivers.exercise_pull.__globals__, "Gateway", Mock(return_value=gateway)
+    )
+    with pytest.raises(receivers.CertificationFailure, match="resume failed"):
+        receivers.exercise_pull("pull-resume")
+    gateway.pull_cursor.assert_not_called()
+    assert receivers.REPORT_PREFIX not in capsys.readouterr().out
+
+
+def test_pull_pause_rejects_a_cursor_advance(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A public pause acknowledgement cannot hide a later committed upstream effect."""
+    gateway = Mock()
+    gateway.pull_cursor.side_effect = ["synthetic-before", "synthetic-after"]
+    monkeypatch.setitem(
+        receivers.exercise_pull.__globals__, "Gateway", Mock(return_value=gateway)
+    )
+    with pytest.raises(receivers.CertificationFailure, match="operator-paused"):
+        receivers.exercise_pull("pull-pause")
+    assert receivers.REPORT_PREFIX not in capsys.readouterr().out
+
+
+def test_pull_cursor_requires_a_real_committed_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An acquired but never-committed cursor remains uninitialized, not progress proof."""
+    gateway = object.__new__(receivers.Gateway)
+    monkeypatch.setattr(
+        gateway,
+        "request",
+        Mock(
+            return_value={
+                "workspaceId": receivers.WORKSPACE,
+                "instanceId": receivers.PULL_CONNECTOR,
+                "encoding": "oci-list-tags-v1",
+                "valueFingerprint": None,
+                "valueLength": None,
+                "leaseHolder": "synthetic-holder",
+            }
+        ),
+    )
+    monkeypatch.setitem(
+        receivers.Gateway.pull_cursor.__globals__,
+        "time",
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 181]), sleep=Mock()),
+    )
+    with pytest.raises(receivers.CertificationFailure, match="cursor observation"):
+        gateway.pull_cursor()
+
+
+def test_vendor_completion_requires_the_registered_wait_to_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A successful started Workflow cannot hide a missing source-associated resume effect."""
+    monkeypatch.setenv("CUSTOS_WAIT_RUN_ID", "synthetic-wait")
+    gateway = Mock()
+    gateway.runs.return_value = [{"runId": "synthetic-start"}]
+    gateway.wait_terminal.side_effect = [
+        None,
+        receivers.CertificationFailure("synthetic wait did not complete"),
+    ]
+    monkeypatch.setitem(
+        receivers.exercise_vendor.__globals__,
+        "Gateway",
+        Mock(return_value=gateway),
+    )
+    with pytest.raises(receivers.CertificationFailure, match="wait did not complete"):
+        receivers.exercise_vendor(redelivery=False)
+    assert [call.args[0] for call in gateway.wait_terminal.call_args_list] == [
+        "synthetic-start",
+        "synthetic-wait",
+    ]
+    assert receivers.REPORT_PREFIX not in capsys.readouterr().out
+
+
+def test_receiver_public_waits_have_a_separate_caller_bound_execution_secret() -> None:
+    """Public wait creation must not borrow the autonomous default or the caller's bearer."""
+    from custos_callctx.execution import ExecutionBindings
+
+    config = smoke.settings(TAG, "custos-system", ["10.96.0.1"], SIDECAR, HELPER)
+    public.configure_public_execution(config)
+    defaults = dict(
+        config["global"]["receiverRuntime"]["executionBindings"]["defaults"]
+    )
+    receivers.configure_public_execution(config)
+    registry = config["global"]["receiverRuntime"]["executionBindings"]
+    bindings = ExecutionBindings.from_json(json.dumps(registry))
+    caller = next(
+        row
+        for row in bindings.bindings
+        if row.identity.principal_id == receivers.OPERATOR
+    )
+    assert caller.secret_ref == receivers.OPERATOR_SECRET
+    assert caller.secret_key == "execution-token"
+    assert registry["defaults"] == defaults
+    assert bindings.select(receivers.WORKSPACE).principal_id == smoke.PRINCIPAL
+    with pytest.raises(receivers.CertificationFailure, match="already exists"):
+        receivers.configure_public_execution(config)
+
+
+def test_receiver_seed_separates_native_json_pools_and_caller_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Definition writes serialize JSON themselves; Auth/Connector use the native JSONB codec."""
+    import custos_pg
+    import custos_pg.pool
+    from custos_auth.tokens import mint_token
+
+    token, _ = mint_token()
+    execution, _ = mint_token()
+    monkeypatch.setenv("CUSTOS_TEST_TOKEN", token)
+    monkeypatch.setenv("CUSTOS_TEST_EXECUTION_TOKEN", execution)
+    monkeypatch.setenv("SMOKE_CONNECTOR_IMAGE", "synthetic@sha256:" + "d" * 64)
+    monkeypatch.setenv("CUSTOS_PG_DSN", "postgresql://synthetic.invalid/unused")
+    pools: list[tuple[dict[str, Any], SimpleNamespace]] = []
+
+    def pool(_dsn: str, **kwargs: Any) -> SimpleNamespace:
+        """Track codec and cleanup ownership without opening a socket."""
+        value = SimpleNamespace(aclose=AsyncMock())
+        pools.append((kwargs, value))
+        return value
+
+    auth = SimpleNamespace(
+        put_principal=AsyncMock(),
+        put_role_binding=AsyncMock(),
+        put_service_token=AsyncMock(),
+    )
+    definitions = SimpleNamespace(put_workflow_version=AsyncMock())
+    catalog = SimpleNamespace(put_connector_type_version=AsyncMock())
+    instances = SimpleNamespace(put_connector_instance=AsyncMock())
+    factories = [
+        ("PgAuthAdapter", auth),
+        ("PgDefinitionAdapter", definitions),
+        ("PgCatalogAdapter", catalog),
+        ("PgConnectorInstanceAdapter", instances),
+    ]
+    constructors = {}
+    for name, value in factories:
+        constructor = Mock(return_value=value)
+        constructors[name] = constructor
+        monkeypatch.setattr(custos_pg, name, constructor)
+    monkeypatch.setattr(custos_pg.pool, "LazyPool", pool)
+    manifest = ROOT / "extensions/connectors/oci-registry/connector-manifest.json"
+    original = Path.read_text
+
+    def read(path: Path, *args: Any, **kwargs: Any) -> str:
+        """Replace only the mounted manifest path used by the in-cluster seed."""
+        return original(
+            manifest if str(path) == "/smoke/connector-manifest.json" else path,
+            *args,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(Path, "read_text", read)
+    asyncio.run(receivers.seed())
+    assert len(pools) == 3
+    assert pools[0][0]["init"] is custos_pg.pool.register_jsonb_codec
+    assert pools[1][0] == {}
+    assert pools[2][0]["init"] is custos_pg.pool.register_jsonb_codec
+    assert constructors["PgDefinitionAdapter"].call_args.kwargs["lazy"] is pools[1][1]
+    assert definitions.put_workflow_version.await_count == 6
+    credentials = [call.args[0] for call in auth.put_service_token.await_args_list]
+    assert len(credentials) == 2 and credentials[0].hash != credentials[1].hash
+    assert all(row.service_account_id == receivers.OPERATOR for row in credentials)
+    for _, value in pools:
+        value.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"completedScenarios": ["unexecuted-scenario"]},
+        {"completedScenarios": list(reversed(receivers.PHASE_SCENARIOS["exercise"]))},
+        {"elapsedSeconds": True},
+        {"elapsedSeconds": float("nan")},
+        {"elapsedSeconds": float("inf")},
+        {"privateCredential": "synthetic-secret-must-not-be-retained"},
+        {"waitingRunId": "unexpected"},
+    ],
+)
+def test_receiver_evidence_rejects_unproven_or_private_report_fields(
+    change: dict[str, Any],
+) -> None:
+    """A real Job's exit code cannot authorize arbitrary scenario claims or private data."""
+    valid = {
+        "sha": TAG,
+        "phase": "exercise",
+        "fullReceiverCertification": False,
+        "completedScenarios": list(receivers.PHASE_SCENARIOS["exercise"]),
+        "elapsedSeconds": 1.5,
+    }
+    assert receivers.validate_report(valid, "exercise", TAG) == valid
+    with pytest.raises(receivers.CertificationFailure, match="invalid phase report"):
+        receivers.validate_report({**valid, **change}, "exercise", TAG)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sha": "b" * 40},
+        {"fullReceiverCertification": True},
+        {"completedScenarios": []},
+        {"privateCredential": "synthetic-private-value"},
+        {"elapsedSeconds": -1},
+    ],
+)
+def test_receiver_recovery_retains_only_exact_source_complete_evidence(
+    monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
+) -> None:
+    """Run the actual orchestration parser; reject private or unsupported in-container claims."""
+    import receiver_recovery
+
+    record = {
+        "sha": TAG,
+        "phase": "recovery",
+        "completedScenarios": list(receiver_recovery.SCENARIOS),
+        "elapsedSeconds": 1.0,
+        "fullReceiverCertification": False,
+    }
+    command = Mock(return_value=receiver_recovery.PREFIX + json.dumps(record))
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    assert receivers.run_recovery() == record
+    arguments = command.call_args.args[0]
+    assert arguments[4:8] == [
+        "deployment/custos-trigger-service",
+        "-c",
+        "trigger-service",
+        "--",
+    ]
+    assert command.call_args.kwargs["timeout"] == 600
+    command.return_value = receiver_recovery.PREFIX + json.dumps({**record, **change})
+    with pytest.raises(receivers.CertificationFailure, match="invalid phase report"):
+        receivers.run_recovery()
+
+
+@pytest.mark.parametrize("reports", [0, 2])
+def test_receiver_recovery_requires_exactly_one_completed_report(
+    monkeypatch: pytest.MonkeyPatch, reports: int
+) -> None:
+    """Missing or duplicated evidence cannot be promoted merely because exec returned success."""
+    import receiver_recovery
+
+    command = Mock(return_value=(receiver_recovery.PREFIX + "{}\n") * reports)
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    with pytest.raises(receivers.CertificationFailure, match="exactly one"):
+        receivers.run_recovery()

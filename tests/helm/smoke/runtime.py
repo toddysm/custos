@@ -88,6 +88,9 @@ def settings(
     cidrs = [str(ipaddress.ip_network(address + "/32")) for address in api_addresses]
     if not cidrs:
         raise ValueError("smoke requires explicit Kubernetes API addresses")
+    registry = os.environ.get("SMOKE_REGISTRY_NAME", "custos-smoke-registry")
+    if re.fullmatch(r"custos-smoke-registry(?:-[a-f0-9]{12})?", registry) is None:
+        raise ValueError("smoke requires a scoped registry name")
     return {
         "namespace": {"name": namespace, "create": False},
         "global": {
@@ -131,7 +134,7 @@ def settings(
                 "enabled": True,
                 "namespace": namespace + "-hooks",
                 "helperImage": helper,
-                "registryUrl": "http://custos-smoke-registry:5000",
+                "registryUrl": f"http://{registry}:5000",
             },
         },
         "migrate": {"image": {"tag": tag}},
