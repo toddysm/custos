@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 WORKSPACE = "workspace-default"
+RUNTIME_PREFIX = "RECEIVER_RUNTIME_COMPLETION "
 OPERATOR = "receiver-certification-operator"
 OPERATOR_SECRET = "receiver-certification-operator"
 WORKFLOW = "receiver-certification"
@@ -491,12 +492,13 @@ class Gateway:
             query["cursor"] = cursor
 
     def wait_terminal(self, run_id: str, *, timeout: float = 180) -> None:
-        """Require a successful real workflow; failures and expiry are not skipped scenarios."""
+        """Observe public terminal projection; emit the run for mandatory runner-side output proof."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             row = self.request("GET", f"/v1/workspaces/{WORKSPACE}/runs/{run_id}")
             state = row.get("status")
             if state == "succeeded":
+                print(RUNTIME_PREFIX + run_id, flush=True)
                 return
             if state in ("failed", "cancelled"):
                 raise CertificationFailure(f"workflow: terminal {state}")
@@ -1228,7 +1230,7 @@ def run_client(
     phase: str,
     waiting_run: str = "",
 ) -> dict[str, Any]:
-    """Require Job success and exactly one matching, sanitized real-effect report for this phase."""
+    """Require phase evidence and runner-side output proof for every publicly completed run."""
     import runtime as smoke
 
     namespace = os.environ["NS"]
@@ -1278,7 +1280,61 @@ def run_client(
         raise CertificationFailure(
             "receiver client job failed; no certification claimed"
         )
-    return validate_report(reports[0], phase, os.environ["GITHUB_SHA"])
+    report = validate_report(reports[0], phase, os.environ["GITHUB_SHA"])
+    run_ids = [
+        line.removeprefix(RUNTIME_PREFIX)
+        for line in logs.splitlines()
+        if line.startswith(RUNTIME_PREFIX)
+    ]
+    minimum = {
+        "exercise": 4,
+        "rotation": 1,
+        "vendor-observe": 2,
+        "pull-resume": 1,
+        "pull-start": 1,
+    }.get(phase, 0)
+    if (
+        len(run_ids) < minimum
+        or (minimum == 0 and run_ids)
+        or len(set(run_ids)) != len(run_ids)
+    ):
+        raise CertificationFailure("receiver phase has incomplete runtime candidates")
+    for run_id in run_ids:
+        verify_run_effect(run_id)
+    return report
+
+
+def verify_run_effect(run_id: str) -> None:
+    """Require the actual Workflow container's SDK/RunOutput proof without exposing its payloads."""
+    import runtime as smoke
+    from receiver_recovery import VERIFIED_PREFIX
+
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run_id) is None:
+        raise CertificationFailure("receiver: invalid runtime candidate")
+    program = Path(__file__).with_name("receiver_recovery.py").read_text()
+    output = smoke.command(
+        [
+            "kubectl",
+            "-n",
+            os.environ["NS"],
+            "exec",
+            "deployment/custos-workflow-service",
+            "-c",
+            "workflow-service",
+            "--",
+            "python",
+            "-c",
+            program,
+            "--verify-runtime",
+            run_id,
+        ],
+        timeout=200,
+    )
+    proofs = [
+        entry for entry in output.splitlines() if entry.startswith(VERIFIED_PREFIX)
+    ]
+    if proofs != [VERIFIED_PREFIX + run_id]:
+        raise CertificationFailure("receiver: runtime proof is missing")
 
 
 async def recovery_logs(program: str) -> str:
@@ -1287,7 +1343,6 @@ async def recovery_logs(program: str) -> str:
     Only fixed protocol lines are consumed from private exec streams. Reap the owned
     kubectl process on every exit; closing stdin also unblocks the remote probe.
     """
-    import runtime as smoke
     from receiver_recovery import PREFIX, VERIFIED_PREFIX, VERIFY_PREFIX
 
     process = await asyncio.create_subprocess_exec(
@@ -1318,40 +1373,9 @@ async def recovery_logs(program: str) -> str:
                 text = line.decode().rstrip("\n")
                 if text.startswith(VERIFY_PREFIX):
                     run_id = text.removeprefix(VERIFY_PREFIX)
-                    if (
-                        len(verified) >= 4
-                        or re.fullmatch(
-                            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run_id
-                        )
-                        is None
-                    ):
+                    if len(verified) >= 4:
                         raise CertificationFailure("recovery: invalid runtime request")
-                    output = await asyncio.to_thread(
-                        smoke.command,
-                        [
-                            "kubectl",
-                            "-n",
-                            os.environ["NS"],
-                            "exec",
-                            "deployment/custos-workflow-service",
-                            "-c",
-                            "workflow-service",
-                            "--",
-                            "python",
-                            "-c",
-                            program,
-                            "--verify-runtime",
-                            run_id,
-                        ],
-                        timeout=200,
-                    )
-                    proofs = [
-                        entry
-                        for entry in output.splitlines()
-                        if entry.startswith(VERIFIED_PREFIX)
-                    ]
-                    if proofs != [VERIFIED_PREFIX + run_id]:
-                        raise CertificationFailure("recovery: runtime proof is missing")
+                    await asyncio.to_thread(verify_run_effect, run_id)
                     verified.append(run_id)
                     process.stdin.write((VERIFIED_PREFIX + run_id + "\n").encode())
                     await process.stdin.drain()

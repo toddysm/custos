@@ -127,6 +127,9 @@ Workflow completion/readback, source-scoped resumes, the exact mixed-batch
 result (2 accepted / 4 rejected), duplicates, credential rotation and tenant
 denial. Admission remains paused until managed runtime readiness succeeds.
 The public token and caller-bound execution credential remain distinct.
+The deployment runner independently verifies successful runtime output and the
+expected effect for each publicly completed start or resume; public clients
+retain their Gateway-only access.
 
 Success requires a zero exit status, `baselineComplete: true` and
 `cleanupVerified: true` in `result.json`, plus a validated, exact-source,

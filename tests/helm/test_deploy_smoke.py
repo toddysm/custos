@@ -623,6 +623,77 @@ def test_successful_readiness_keeps_original_evidence_and_skips_failure_collecti
     assert not (tmp_path / "runtime-readiness-diagnostics.json").exists()
 
 
+def test_public_success_only_emits_a_runner_runtime_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Public projection never supplies backend authority or proves the Workflow's domain outcome."""
+    gateway = object.__new__(receivers.Gateway)
+    monkeypatch.setattr(gateway, "request", Mock(return_value={"status": "succeeded"}))
+    run_id = "00000000-0000-4000-8000-000000000001"
+    gateway.wait_terminal(run_id)
+    assert capsys.readouterr().out == receivers.RUNTIME_PREFIX + run_id + "\n"
+
+
+@pytest.mark.parametrize(
+    "defect", [None, "missing-candidate", "missing-proof", "failed-runtime"]
+)
+def test_receiver_phase_requires_runner_output_verification(
+    monkeypatch: pytest.MonkeyPatch,
+    defect: str | None,
+) -> None:
+    """A successful public Job/report cannot mask absent or failed actual start/resume effects."""
+    import receiver_recovery
+
+    phase = "pull-resume"
+    run_id = "00000000-0000-4000-8000-000000000001"
+    report = {
+        "sha": TAG,
+        "phase": phase,
+        "completedScenarios": list(receivers.PHASE_SCENARIOS[phase]),
+        "elapsedSeconds": 1.0,
+        "fullReceiverCertification": False,
+    }
+    logs = receivers.REPORT_PREFIX + json.dumps(report)
+    if defect != "missing-candidate":
+        logs += "\n" + receivers.RUNTIME_PREFIX + run_id
+    result: str | Exception = (
+        RuntimeError("controlled failed Workflow output")
+        if defect == "failed-runtime"
+        else ""
+        if defect == "missing-proof"
+        else receiver_recovery.VERIFIED_PREFIX + run_id
+    )
+    command = Mock(
+        side_effect=[
+            "created",
+            json.dumps({"status": {"succeeded": 1}}),
+            logs,
+            result,
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    if defect:
+        with pytest.raises(RuntimeError):
+            receivers.run_client("synthetic:tested", "10.244.0.12", phase=phase)
+    else:
+        assert (
+            receivers.run_client("synthetic:tested", "10.244.0.12", phase=phase)
+            == report
+        )
+        args = command.call_args.args[0]
+        assert args[4:8] == [
+            "deployment/custos-workflow-service",
+            "-c",
+            "workflow-service",
+            "--",
+        ]
+        assert args[-2:] == ["--verify-runtime", run_id]
+        assert command.call_args.kwargs["timeout"] == 200
+
+
 @pytest.mark.parametrize(
     "change",
     [
