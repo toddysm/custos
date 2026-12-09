@@ -3600,6 +3600,61 @@ def test_webhook_completion_keeps_the_single_verified_effect_set(
     )
 
 
+@pytest.mark.parametrize("scheduled_effect", [False, True])
+def test_scheduled_receiver_cannot_accept_an_unrelated_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+    scheduled_effect: bool,
+) -> None:
+    """Only new runs of the scheduled-specific version can certify the scheduled receiver."""
+    gateway = Mock()
+    gateway.request.return_value = {"runId": "synthetic-manual"}
+    reads: dict[str | None, int] = {}
+
+    def runs(workflow: str | None = None) -> list[dict[str, str]]:
+        """Expose a late unrelated run, and optionally the actual scheduled effect."""
+        reads[workflow] = reads.get(workflow, 0) + 1
+        if workflow == receivers.SCHEDULED_WORKFLOW:
+            return (
+                [{"runId": "synthetic-scheduled"}]
+                if scheduled_effect and reads[workflow] > 1
+                else []
+            )
+        return [] if reads[workflow] < 3 else [{"runId": "synthetic-unrelated"}]
+
+    gateway.runs.side_effect = runs
+    globals_ = receivers.exercise.__globals__
+    monkeypatch.setitem(globals_, "Gateway", Mock(return_value=gateway))
+    monkeypatch.setitem(globals_, "check_network_isolation", Mock())
+    monkeypatch.setitem(globals_, "exercise_webhook", Mock(return_value=[]))
+    report = Mock()
+    monkeypatch.setitem(globals_, "emit_report", report)
+    monkeypatch.setitem(
+        globals_,
+        "time",
+        SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 181]), sleep=Mock()),
+    )
+    monkeypatch.setenv("CUSTOS_BACKEND_POD_IP", "10.244.0.12")
+    if scheduled_effect:
+        receivers.exercise()
+        assert [call.args[0] for call in gateway.wait_terminal.call_args_list] == [
+            "synthetic-manual",
+            "synthetic-scheduled",
+        ]
+        report.assert_called_once()
+    else:
+        with pytest.raises(
+            receivers.CertificationFailure, match="scheduled: no workflow effect"
+        ):
+            receivers.exercise()
+        report.assert_not_called()
+        assert [call.args[0] for call in gateway.wait_terminal.call_args_list] == [
+            "synthetic-manual"
+        ]
+    assert gateway.subscription.call_args.kwargs == {
+        "workflow": receivers.SCHEDULED_WORKFLOW
+    }
+
+
 def test_vendor_public_effect_deadline_does_not_accept_a_producer_acknowledgement(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -3814,7 +3869,13 @@ def test_receiver_seed_separates_native_json_pools_and_caller_credentials(
         "smoke-oci-registry",
         "sha256:" + "d" * 64,
     )
-    assert definitions.put_workflow_version.await_count == 6
+    assert definitions.put_workflow_version.await_count == 7
+    scheduled = next(
+        call
+        for call in definitions.put_workflow_version.await_args_list
+        if call.args[1] == receivers.SCHEDULED_WORKFLOW
+    )
+    assert scheduled.args[3]["metadata"]["name"] == receivers.SCHEDULED_WORKFLOW
     credentials = [call.args[0] for call in auth.put_service_token.await_args_list]
     assert len(credentials) == 2 and credentials[0].hash != credentials[1].hash
     assert all(row.service_account_id == receivers.OPERATOR for row in credentials)

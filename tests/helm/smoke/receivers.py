@@ -36,6 +36,7 @@ RUNTIME_PREFIX = "RECEIVER_RUNTIME_COMPLETION "
 OPERATOR = "receiver-certification-operator"
 OPERATOR_SECRET = "receiver-certification-operator"
 WORKFLOW = "receiver-certification"
+SCHEDULED_WORKFLOW = "receiver-certification-scheduled"
 WAIT_WORKFLOW = "receiver-certification-wait"
 WEBHOOK_WORKFLOW = "receiver-certification-webhook"
 VENDOR_WORKFLOW = "receiver-certification-vendor-push"
@@ -319,6 +320,7 @@ async def seed() -> None:
         definitions = PgDefinitionAdapter(lazy=definition_pool)
         for name, waiting in (
             (WORKFLOW, False),
+            (SCHEDULED_WORKFLOW, False),
             (WAIT_WORKFLOW, True),
             (WEBHOOK_WORKFLOW, False),
             (VENDOR_WORKFLOW, False),
@@ -693,7 +695,7 @@ def exercise_webhook(gateway: Gateway, *, rotating: bool) -> list[str]:
 
 
 def exercise(*, rotating: bool = False) -> None:
-    """Emit only completed public-client scenarios; rotation runs after the runner changes the key."""
+    """Isolate scheduled effects by Workflow version; rotation runs only after the key changes."""
     gateway = Gateway()
     started = time.monotonic()
     completed: list[str] = []
@@ -723,12 +725,16 @@ def exercise(*, rotating: bool = False) -> None:
         raise CertificationFailure("manual: missing run identifier")
     gateway.wait_terminal(run_id)
     completed.append("manual-trigger-real-workflow-completion")
-    before = {row["runId"] for row in gateway.runs()}
-    scheduled = gateway.subscription("scheduled")
+    before = {row["runId"] for row in gateway.runs(SCHEDULED_WORKFLOW)}
+    scheduled = gateway.subscription("scheduled", workflow=SCHEDULED_WORKFLOW)
     try:
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
-            new = [row for row in gateway.runs() if row["runId"] not in before]
+            new = [
+                row
+                for row in gateway.runs(SCHEDULED_WORKFLOW)
+                if row["runId"] not in before
+            ]
             if new:
                 for row in new:
                     gateway.wait_terminal(row["runId"])
