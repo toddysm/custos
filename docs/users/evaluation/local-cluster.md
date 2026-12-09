@@ -77,6 +77,86 @@ variant of the same flow.
 
 > **Prefer to script it?** [`custosctl`](../../developers/custosctl.md) is the developer CLI that automates most of this flow — `custosctl up` creates the `kind` cluster, installs the prereqs, and runs `helm install` (steps 2–3 and 5–6; you still build/load the images in step 4 yourself), and `custosctl e2e` also seeds the OOTB catalog and runs a sample workflow. This page is the readable walkthrough of what the CLI does under the hood.
 
+## Automated four-receiver baseline on local kind
+
+The [local runner](../../../tests/helm/smoke/local.py) replays the reviewed
+installation steps from the deployment-smoke workflow instead of maintaining
+a second installation recipe. It creates its own kind cluster and registry,
+uses a temporary kubeconfig rather than changing your current context, and
+removes only its own resources on success, failure or interruption.
+Generated manifests, including the PostgreSQL Cluster, stay in the run's private
+temporary directory rather than shared fixed paths.
+It never starts or reconfigures your container runtime.
+
+Use an existing **dedicated, idle local Docker-compatible engine**, with at
+least **4 CPUs and 8 GiB** assigned. This is a preflight minimum, not a measured
+capacity guarantee. Existing running containers, a remote Docker context,
+occupied local port 5001, or incompatible Helm fail preflight; do not stop,
+prune or repurpose someone else's environment to make it pass.
+Use **Helm 3.16.2** on your command search path, not Helm 4. The required kind
+node and workload images must support the engine's architecture; Apple Silicon
+results are not AMD64 certification. Internet access is needed for pinned
+upstream charts/images. No Azure credentials or Bicep deployment is needed.
+The runner normalizes the engine architecture for hook resolution and scheduling.
+Its in-cluster registry endpoint and node mirror share the same origin; only
+Connector Pods receive egress to that registry's private address on TCP port 5000.
+
+From a dedicated checkout, prepare an isolated Python environment:
+
+```bash
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e src/libs/storage-provider-layer \
+  -e src/libs/custos-postgres -e src/libs/custos-callctx -e src/libs/custos-cel \
+  -e src/services/auth-service -e src/services/workflow-service \
+  -e src/services/api-gateway -e src/services/connector-service \
+  -e src/services/trigger-service -e src/jobs/bootstrap -e tests/helm
+```
+
+Commit the source to be tested first: the runner rejects a dirty checkout so
+the image tags, phase reports and result identify the exact tested commit.
+Then run with a **new** evidence-directory path:
+
+```bash
+python tests/helm/smoke/local.py --output build/receiver-baseline
+```
+
+The runner keeps the enforcing Cilium network configuration and real
+PostgreSQL/Dapr/Workflow services. It checks four receiver paths and actual
+Workflow completion/readback, source-scoped resumes, the exact mixed-batch
+result (2 accepted / 4 rejected), duplicates, credential rotation and tenant
+denial. Admission remains paused until managed runtime readiness succeeds.
+The public token and caller-bound execution credential remain distinct.
+The deployment runner independently verifies successful runtime output and the
+expected effect for each publicly completed start or resume; public clients
+retain their Gateway-only access.
+
+Success requires a zero exit status, `baselineComplete: true` and
+`cleanupVerified: true` in `result.json`, plus a validated, exact-source,
+complete ordered `receiver-evidence.json`. Neither Job completion nor accepted
+HTTP requests are sufficient. `fullReceiverCertification` remains **false**:
+this four-receiver baseline does not certify the other recovery, scale, security or
+shutdown matrices. The recovery probe is preserved for separately authorized
+execution; direct receiver-script invocation retains its existing recovery
+behavior unless `--baseline-only` is supplied.
+That probe verifies successful runtime output in the Workflow container before
+replay proceeds; it does not rely on the persisted run status becoming terminal.
+
+On failure, the result records the last completed installation steps and safe
+failure category. Captured command streams and credentials are not printed.
+An absent result can indicate preflight failed before any resources were
+created. An unsuccessful cleanup leaves `cleanupVerified: false`; inspect
+only the run's cluster name and owner-labeled registry before recovery, never
+use a global Docker prune. Resolve the reported failure and confirm cleanup
+before rerunning with a new evidence directory.
+
+GitHub-hosted unit, lint, type and Helm contract checks remain enabled for
+both supported Python versions. Hosted deployment-smoke and binding-cluster
+workflows are manual-only; the service workflow's kind integration requires
+explicit manual opt-in. Local deployment success is **not** green hosted CI:
+retain the actual current-head check results separately. Running the local test
+does not dispatch a hosted deployment workflow.
+
 ## Inspect smoke evidence before recovery
 
 The hosted workflow uploads safe reports under `runtime-smoke-evidence` before

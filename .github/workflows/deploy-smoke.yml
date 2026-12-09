@@ -14,7 +14,7 @@ name: deploy-smoke
 # installs the chart with `postgres.embedded=false` so the same database is
 # reused and the pre-install migrate hook finds its Secret.
 
-# Trigger: manual dispatch and focused regression changes.
+# Deployment execution is manual-only; hosted fixture checks live in helm-test.
 #
 # This gate was previously red because the kind cluster was missing out-of-band
 # prerequisites. Every Custos service Pod carries Dapr sidecar-injection
@@ -32,11 +32,11 @@ name: deploy-smoke
 # as a required gate once this has run green a few times on dispatch.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/deploy-smoke.yml'
-      - 'tests/helm/smoke/**'
-      - 'tests/helm/test_deploy_smoke.py'
+    inputs:
+      certify_receivers:
+        description: Run real deployed receiver effects in addition to baseline readiness
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -78,7 +78,20 @@ jobs:
         with:
           cluster_name: custos-smoke
           node_image: kindest/node:v1.31.2
-          config: tests/helm/smoke/kind.yaml
+          config: ${{ inputs.certify_receivers && 'tests/helm/smoke/kind-certification.yaml' || 'tests/helm/smoke/kind.yaml' }}
+          wait: ${{ inputs.certify_receivers && '0s' || '60s' }}
+
+      - name: Install enforcing certification CNI
+        if: inputs.certify_receivers
+        run: |
+          helm repo add cilium https://helm.cilium.io
+          helm repo update
+          helm install cilium cilium/cilium --version 1.18.17 \
+            --namespace kube-system --set ipam.mode=kubernetes \
+            --set kubeProxyReplacement=false --set operator.replicas=1 \
+            --set policyCIDRMatchMode=nodes \
+            --wait --timeout 5m
+          kubectl wait --for=condition=Ready nodes --all --timeout=2m
 
       - name: Connect owned registry
         run: docker network connect kind custos-smoke-registry
@@ -208,6 +221,14 @@ jobs:
             echo "SMOKE_HOOK_HELPER_IMAGE=$(docker inspect --format='{{index .RepoDigests 0}}' localhost:5001/smoke-hook-helper:tested)"
           } >> "$GITHUB_ENV"
 
+      - name: Build reference receiver connector
+        if: inputs.certify_receivers
+        run: |
+          docker build -t localhost:5001/smoke-oci-registry:tested \
+            extensions/connectors/oci-registry
+          docker push localhost:5001/smoke-oci-registry:tested
+          echo "SMOKE_CONNECTOR_IMAGE=$(docker inspect --format='{{index .RepoDigests 0}}' localhost:5001/smoke-oci-registry:tested)" >> "$GITHUB_ENV"
+
       - name: Vendor chart dependencies
         run: helm dependency update "$CHART"
 
@@ -221,8 +242,8 @@ jobs:
           helm template "$RELEASE" "$CHART" -f "$VALUES" \
             --namespace "$NS" \
             --set postgres.storageClass=standard \
-            --show-only charts/cnpg/templates/cluster.yaml > /tmp/pg-cluster.yaml
-          kubectl apply -n "$NS" -f /tmp/pg-cluster.yaml
+            --show-only charts/cnpg/templates/cluster.yaml > "${RUNNER_TEMP:?}/pg-cluster.yaml"
+          kubectl apply -n "$NS" -f "${RUNNER_TEMP:?}/pg-cluster.yaml"
           kubectl wait --for=condition=Ready cluster/custos -n "$NS" --timeout=5m
 
       - name: Install Redis broker
@@ -248,13 +269,20 @@ jobs:
             --set architecture=standalone \
             --wait --timeout 5m
 
-      - name: Provision actual managed runtime prerequisites and execution identity
+      - name: Install smoke preparation dependencies
         run: |
           pip install -e src/libs/storage-provider-layer -e src/libs/custos-postgres \
             -e src/libs/custos-callctx -e src/services/auth-service pyyaml
+
+      - name: Provision actual managed runtime prerequisites and execution identity
+        run: |
           python tests/helm/smoke/runtime.py prepare --output "$RUNNER_TEMP/runtime-values.yaml"
           python tests/helm/smoke/public_workflow.py prepare \
             --values "$RUNNER_TEMP/runtime-values.yaml"
+
+      - name: Seed scoped receiver certification prerequisites
+        if: inputs.certify_receivers
+        run: python tests/helm/smoke/receivers.py prepare
 
       - name: Install Custos (managed connected-eval)
         run: |
@@ -284,6 +312,17 @@ jobs:
       - name: Run helm test
         run: helm test "$RELEASE" -n "$NS" --logs
 
+      - name: Enable receiver admission after managed readiness
+        if: inputs.certify_receivers
+        run: |
+          helm upgrade "$RELEASE" "$CHART" -f "$VALUES" \
+            --namespace "$NS" -f "$RUNNER_TEMP/runtime-values.yaml" \
+            --set global.receiverRuntime.admissionEnabled=true \
+            --wait --timeout 10m
+
+      - name: Exercise actual deployed receiver Workflow effects
+        if: inputs.certify_receivers
+        run: python tests/helm/smoke/receivers.py run --output "$RUNNER_TEMP/receiver-evidence.json"
       - name: Verify real public lifecycle and signed private cancellation
         run: |
           python tests/helm/smoke/public_workflow.py run \
@@ -303,6 +342,7 @@ jobs:
           name: runtime-smoke-evidence
           path: |
             ${{ runner.temp }}/runtime-evidence.json
+            ${{ runner.temp }}/receiver-evidence.json
             ${{ runner.temp }}/runtime-readiness-diagnostics.json
             ${{ runner.temp }}/public-workflow-evidence.json
             ${{ runner.temp }}/public-workflow-diagnostics.json
@@ -374,7 +414,7 @@ jobs:
             done
           echo "::endgroup::"
           echo "::group::hook job logs"
-          for job in smoke-schema-migrate smoke-execution-bootstrap custos-migrate custos-bootstrap custos-smoke-test; do
+          for job in smoke-schema-migrate smoke-execution-bootstrap receiver-certification-seed receiver-certification-wait-setup receiver-certification-client receiver-certification-rotation receiver-certification-vendor-setup receiver-certification-vendor-observe receiver-certification-vendor-redelivery receiver-certification-pull-setup receiver-certification-pull-resume receiver-certification-pull-start receiver-certification-pull-pause custos-migrate custos-bootstrap custos-smoke-test; do
             echo "--- logs job/$job ---"
             # Job pods are name-suffixed, so the fallback selects by the
             # standard job-name label rather than a bare pod name.

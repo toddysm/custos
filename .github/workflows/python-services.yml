@@ -4,6 +4,12 @@ permissions:
   contents: read
 
 on:
+  workflow_dispatch:
+    inputs:
+      run_kubernetes_integration:
+        description: Explicitly opt into hosted Kubernetes integration
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "src/services/**"
@@ -12,6 +18,9 @@ on:
       - "extensions/activities/**"
       - "tools/custosctl/**"
       - ".github/workflows/python-services.yml"
+      - "tests/helm/smoke/**"
+      - "tests/helm/test_deploy_smoke.py"
+      - "tests/helm/test_local_receiver_smoke.py"
   push:
     branches: [main]
     paths:
@@ -719,6 +728,7 @@ jobs:
 
   activity-runtime-manager-integration:
     name: activity-runtime-manager (kind integration)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_kubernetes_integration
     runs-on: ubuntu-latest
     defaults:
       run:

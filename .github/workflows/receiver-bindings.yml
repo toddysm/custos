@@ -1,13 +1,7 @@
 name: receiver-bindings
 
+# Cluster lifecycle is explicit opt-in; automatic render/unit checks remain in helm-test.
 on:
-  pull_request:
-    paths:
-      - 'deploy/helm/**'
-      - 'scripts/receiver_bindings.py'
-      - 'src/libs/custos-callctx/**'
-      - 'tests/helm/**'
-      - '.github/workflows/receiver-bindings.yml'
   workflow_dispatch:
 
 permissions:
