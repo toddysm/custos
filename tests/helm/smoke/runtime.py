@@ -91,6 +91,9 @@ def settings(
     registry = os.environ.get("SMOKE_REGISTRY_NAME", "custos-smoke-registry")
     if re.fullmatch(r"custos-smoke-registry(?:-[a-f0-9]{12})?", registry) is None:
         raise ValueError("smoke requires a scoped registry name")
+    architecture = os.environ.get("SMOKE_ARCHITECTURE", "amd64")
+    if architecture not in ("amd64", "arm64"):
+        raise ValueError("smoke requires a normalized engine architecture")
     return {
         "namespace": {"name": namespace, "create": False},
         "global": {
@@ -134,7 +137,8 @@ def settings(
                 "enabled": True,
                 "namespace": namespace + "-hooks",
                 "helperImage": helper,
-                "registryUrl": f"http://{registry}:5000",
+                "registryUrl": f"http://{registry}.{namespace}.svc:5000",
+                "architecture": architecture,
             },
         },
         "migrate": {"image": {"tag": tag}},
@@ -284,6 +288,79 @@ def prepare(output: Path) -> None:
         addresses,
         os.environ["SMOKE_SIDECAR_IMAGE"],
         os.environ["SMOKE_HOOK_HELPER_IMAGE"],
+    )
+    registry = os.environ.get("SMOKE_REGISTRY_NAME", "custos-smoke-registry")
+    registry_address = ipaddress.IPv4Address(
+        command(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                '{{(index .NetworkSettings.Networks "kind").IPAddress}}',
+                registry,
+            ]
+        ).strip()
+    )
+    if (
+        not registry_address.is_private
+        or registry_address.is_loopback
+        or registry_address.is_unspecified
+    ):
+        raise ValueError("smoke registry requires its private kind-network address")
+    kube(
+        "create",
+        "-f",
+        "-",
+        payload={
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": registry},
+            "spec": {
+                "clusterIP": "None",
+                "ports": [{"port": 5000, "targetPort": 5000}],
+            },
+        },
+    )
+    kube(
+        "create",
+        "-f",
+        "-",
+        payload={
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": registry},
+            "subsets": [
+                {
+                    "addresses": [{"ip": str(registry_address)}],
+                    "ports": [{"port": 5000}],
+                }
+            ],
+        },
+    )
+    kube(
+        "create",
+        "-f",
+        "-",
+        payload={
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "smoke-connector-registry"},
+            "spec": {
+                "podSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "connector-service",
+                        "app.kubernetes.io/instance": os.environ["RELEASE"],
+                    }
+                },
+                "policyTypes": ["Egress"],
+                "egress": [
+                    {
+                        "to": [{"ipBlock": {"cidr": str(registry_address) + "/32"}}],
+                        "ports": [{"protocol": "TCP", "port": 5000}],
+                    }
+                ],
+            },
+        },
     )
     output.write_text(yaml.safe_dump(config))
     runtime = config["global"]["receiverRuntime"]

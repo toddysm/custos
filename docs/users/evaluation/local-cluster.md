@@ -95,6 +95,9 @@ Use **Helm 3.16.2** on your command search path, not Helm 4. The required kind
 node and workload images must support the engine's architecture; Apple Silicon
 results are not AMD64 certification. Internet access is needed for pinned
 upstream charts/images. No Azure credentials or Bicep deployment is needed.
+The runner normalizes the engine architecture for hook resolution and scheduling.
+Its in-cluster registry endpoint and node mirror share the same origin; only
+Connector Pods receive egress to that registry's private address on TCP port 5000.
 
 From a dedicated checkout, prepare an isolated Python environment:
 
@@ -127,7 +130,7 @@ Success requires a zero exit status, `baselineComplete: true` and
 `cleanupVerified: true` in `result.json`, plus a validated, exact-source,
 complete ordered `receiver-evidence.json`. Neither Job completion nor accepted
 HTTP requests are sufficient. `fullReceiverCertification` remains **false**:
-this C1 baseline does not certify the other recovery, scale, security or
+this four-receiver baseline does not certify the other recovery, scale, security or
 shutdown matrices. The recovery probe is preserved for separately authorized
 execution; direct receiver-script invocation retains its existing recovery
 behavior unless `--baseline-only` is supplied.
@@ -137,14 +140,15 @@ failure category. Captured command streams and credentials are not printed.
 An absent result can indicate preflight failed before any resources were
 created. An unsuccessful cleanup leaves `cleanupVerified: false`; inspect
 only the run's cluster name and owner-labeled registry before recovery, never
-use a global Docker prune. Do not retry beyond the approved execution budget.
+use a global Docker prune. Resolve the reported failure and confirm cleanup
+before rerunning with a new evidence directory.
 
 GitHub-hosted unit, lint, type and Helm contract checks remain enabled for
 both supported Python versions. Hosted deployment-smoke and binding-cluster
 workflows are manual-only; the service workflow's kind integration requires
 explicit manual opt-in. Local deployment success is **not** green hosted CI:
-retain the actual current-head check results separately. Publication, hosted
-deployment testing and merge still require their respective authorization.
+retain the actual current-head check results separately. Running the local test
+does not dispatch a hosted deployment workflow.
 
 ## Inspect smoke evidence before recovery
 

@@ -162,7 +162,7 @@ def preflight(env: dict[str, str]) -> tuple[str, str]:
         )
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 5001))
-    return sha, architecture
+    return sha, {"x86_64": "amd64", "aarch64": "arm64"}.get(architecture, architecture)
 
 
 def wait_registry() -> None:
@@ -295,6 +295,7 @@ def run(output: Path) -> None:
         IMAGE_PREFIX="ghcr.io/toddysm/custos",
         GITHUB_SHA=sha,
         DOCKER_BUILDKIT="1",
+        SMOKE_ARCHITECTURE=architecture,
     )
     output.mkdir(parents=True, exist_ok=False)
     output = output.resolve()
@@ -398,7 +399,12 @@ def run(output: Path) -> None:
                     helper_environment(Path(env["GITHUB_ENV"]), env)
                     report["completedSteps"].append(name)
                 evidence = json.loads((private / "receiver-evidence.json").read_text())
-                receivers.validate_evidence(evidence, sha, recovery=False)
+                try:
+                    receivers.validate_evidence(evidence, sha, recovery=False)
+                except receivers.CertificationFailure:
+                    raise LocalFailure(
+                        "invalid receiver evidence; no success claimed"
+                    ) from None
                 (output / "receiver-evidence.json").write_text(
                     json.dumps(evidence, indent=2)
                 )
@@ -417,9 +423,16 @@ def run(output: Path) -> None:
                     evidence_path = private / "receiver-evidence.json"
                     if evidence_path.exists():
                         partial = json.loads(evidence_path.read_text())
-                        receivers.validate_evidence(
-                            partial, sha, recovery=False, complete=False
-                        )
+                        try:
+                            receivers.validate_evidence(
+                                partial, sha, recovery=False, complete=False
+                            )
+                        except receivers.CertificationFailure:
+                            report["baselineComplete"] = False
+                            report["failureCategory"] = "LocalFailure"
+                            raise LocalFailure(
+                                "invalid partial receiver evidence; no success claimed"
+                            ) from None
                         (output / "receiver-evidence.json").write_text(
                             json.dumps(partial, indent=2)
                         )

@@ -139,9 +139,15 @@ def test_docker_context_cannot_override_a_safe_host_with_a_remote_engine(
     assert command.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "architecture,normalized",
+    [("amd64", "amd64"), ("x86_64", "amd64"), ("arm64", "arm64"), ("aarch64", "arm64")],
+)
 def test_preflight_freezes_the_validated_local_endpoint(
     monkeypatch: pytest.MonkeyPatch,
     isolated_python: None,
+    architecture: str,
+    normalized: str,
 ) -> None:
     """Later Docker/kind commands must use the endpoint inspected despite conflicting inherited flags."""
     command = Mock(
@@ -150,7 +156,9 @@ def test_preflight_freezes_the_validated_local_endpoint(
             "",
             SHA,
             "v3.16.2+fixture",
-            json.dumps({"NCPU": 4, "MemTotal": 8 * 1024**3, "Architecture": "arm64"}),
+            json.dumps(
+                {"NCPU": 4, "MemTotal": 8 * 1024**3, "Architecture": architecture}
+            ),
             "",
         ]
     )
@@ -159,7 +167,7 @@ def test_preflight_freezes_the_validated_local_endpoint(
         local.preflight.__globals__, "socket", SimpleNamespace(socket=MagicMock())
     )
     env = {"DOCKER_CONTEXT": "owned", "DOCKER_HOST": "ssh://synthetic.invalid"}
-    assert local.preflight(env) == (SHA, "arm64")
+    assert local.preflight(env) == (SHA, normalized)
     assert env == {"DOCKER_HOST": "unix:///owned.sock"}
 
 
@@ -284,4 +292,57 @@ def test_failed_local_step_cleans_up_and_retains_only_safe_partial_state(
     assert env["HELM_KUBECONTEXT"] == f"kind-custos-c1-{TOKEN}"
     assert "HELM_KUBEAPISERVER" not in env and "HELM_KUBETOKEN" not in env
     assert "HELM_REPOSITORY_CONFIG" not in env
+    assert env["SMOKE_ARCHITECTURE"] == "arm64"
     assert not Path(env["KUBECONFIG"]).parent.exists()
+
+
+@pytest.mark.parametrize("invalid_at", ["complete", "partial"])
+def test_invalid_receiver_evidence_has_safe_failure_and_verified_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    invalid_at: str,
+) -> None:
+    """Both validation boundaries must exit safely, mark failure and still clean owned resources."""
+    output = tmp_path / "evidence"
+    globals_ = local.run.__globals__
+    monkeypatch.setitem(sys.modules, "receivers", receivers)
+    monkeypatch.setitem(globals_, "preflight", Mock(return_value=(SHA, "arm64")))
+    monkeypatch.setitem(globals_, "workflow_steps", Mock(return_value=[]))
+    monkeypatch.setitem(globals_, "wait_registry", Mock())
+    monkeypatch.setattr(
+        globals_["uuid"], "uuid4", Mock(return_value=SimpleNamespace(hex="a" * 32))
+    )
+
+    def command(args: list[str], env: dict[str, str], **kwargs: Any) -> str:
+        """Supply only synthetic container lifecycle responses and a private invalid report."""
+        if args[:3] == ["kubectl", "config", "current-context"]:
+            (Path(env["RUNNER_TEMP"]) / "receiver-evidence.json").write_text(
+                json.dumps({"credential": "synthetic-private-value"})
+            )
+            return f"kind-custos-c1-{TOKEN}"
+        return ""
+
+    failure = receivers.CertificationFailure("synthetic-private-value")
+    validate = Mock(
+        side_effect=[failure, failure] if invalid_at == "complete" else [None, failure]
+    )
+    monkeypatch.setattr(receivers, "validate_evidence", validate)
+    monkeypatch.setitem(globals_, "command", command)
+    cleanup = Mock()
+    monkeypatch.setitem(globals_, "cleanup", cleanup)
+    monkeypatch.setattr(local.signal, "signal", Mock())
+    monkeypatch.setattr(sys, "argv", ["local.py", "--output", str(output)])
+    with pytest.raises(SystemExit) as exited:
+        local.main()
+    assert exited.value.code == 1
+    result = json.loads((output / "result.json").read_text())
+    assert result["failureCategory"] == "LocalFailure"
+    assert result["baselineComplete"] is False
+    assert result["cleanupVerified"] is True
+    assert result["receiverEvidenceAvailable"] is False
+    cleanup.assert_called_once()
+    captured = capsys.readouterr()
+    assert "LOCAL_CERTIFICATION_FAILED" in captured.err
+    assert "synthetic-private-value" not in captured.err + captured.out
+    assert "Traceback" not in captured.err

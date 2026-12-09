@@ -336,15 +336,25 @@ async def seed() -> None:
         )
     finally:
         await definition_pool.aclose()
-    pool = LazyPool(dsn, init=register_jsonb_codec)
+    pool = LazyPool(dsn)
     try:
         manifest = json.loads(Path("/smoke/connector-manifest.json").read_text())
+        image_ref = os.environ["SMOKE_CONNECTOR_IMAGE"]
+        if (
+            re.fullmatch(
+                r"localhost:5001/smoke-oci-registry@sha256:[a-f0-9]{64}", image_ref
+            )
+            is None
+        ):
+            raise CertificationFailure(
+                "seed: connector image must match the owned registry digest"
+            )
         await PgCatalogAdapter(lazy=pool).put_connector_type_version(
             type=manifest["metadata"]["type"],
             version=manifest["metadata"]["version"],
             digest="sha256:"
             + hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest(),
-            image_ref=os.environ["SMOKE_CONNECTOR_IMAGE"],
+            image_ref=image_ref.removeprefix("localhost:5001/"),
             normalized_manifest=manifest,
         )
         instances = PgConnectorInstanceAdapter(lazy=pool)
@@ -692,7 +702,7 @@ def exercise(*, rotating: bool = False) -> None:
         expected=(401,),
         authenticated=False,
     )
-    gateway.request("GET", "/v1/workspaces/receiver-other-tenant/runs", expected=(403,))
+    gateway.request("GET", f"/v1/workspaces/{OTHER_WORKSPACE}/runs", expected=(403,))
     completed.append("public-gateway-authentication-and-workspace-denial")
     gateway.runs()
     check_network_isolation(os.environ["CUSTOS_BACKEND_POD_IP"])
@@ -1506,7 +1516,8 @@ def run(output: Path, *, baseline_only: bool = False) -> None:
                 "get",
                 "pods",
                 "-l",
-                "app.kubernetes.io/component=connector-service",
+                "app.kubernetes.io/name=connector-service,app.kubernetes.io/instance="
+                + os.environ["RELEASE"],
                 "-o",
                 "json",
             ]

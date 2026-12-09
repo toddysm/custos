@@ -238,9 +238,11 @@ def test_preseed_uses_real_bootstrap_image_and_secret_projection() -> None:
     assert job["spec"]["activeDeadlineSeconds"] == 180
 
 
+@pytest.mark.parametrize("architecture", ["amd64", "arm64"])
 def test_prepare_migrates_before_identity_and_keeps_secrets_out_of_values(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    architecture: str,
 ) -> None:
     """Pre-admission jobs run in dependency order; only Secret references reach the overlay."""
     documents = managed_render()
@@ -253,6 +255,8 @@ def test_prepare_migrates_before_identity_and_keeps_secrets_out_of_values(
             return json.dumps({"spec": {"clusterIP": "10.96.0.1"}})
         if args[:4] == ["kubectl", "get", "endpoints", "kubernetes"]:
             return json.dumps({"subsets": [{"addresses": [{"ip": "172.18.0.2"}]}]})
+        if args[:2] == ["docker", "inspect"]:
+            return "172.18.0.3"
         if args[0] == "openssl":
             Path(args[args.index("-out") + 1]).write_text("synthetic certificate")
             Path(args[args.index("-keyout") + 1]).write_text("synthetic private key")
@@ -268,10 +272,57 @@ def test_prepare_migrates_before_identity_and_keeps_secrets_out_of_values(
         "SMOKE_HOOK_HELPER_IMAGE": HELPER,
         "CHART": "unused-chart",
         "VALUES": "unused-profile",
+        "RELEASE": "custos",
+        "SMOKE_ARCHITECTURE": architecture,
     }.items():
         monkeypatch.setenv(key, value)
     output = tmp_path / "values.yaml"
     smoke.prepare(output)
+    config = yaml.safe_load(output.read_text())
+    hooks = config["connector-service"]["hookRuntime"]
+    assert hooks["architecture"] == architecture
+    registry = hooks["registryUrl"].removeprefix("http://").removesuffix(":5000")
+    resources = {
+        payload["kind"]: payload
+        for _, payload in calls
+        if isinstance(payload, dict)
+        and payload.get("kind") in ("Service", "Endpoints", "NetworkPolicy")
+    }
+    assert registry == resources["Service"]["metadata"]["name"] + ".custos-system.svc"
+    assert resources["Service"]["spec"]["clusterIP"] == "None"
+    assert resources["Endpoints"]["subsets"] == [
+        {"addresses": [{"ip": "172.18.0.3"}], "ports": [{"port": 5000}]}
+    ]
+    connector = next(
+        row
+        for row in documents
+        if row["kind"] == "Deployment"
+        and row["metadata"]["name"] == "custos-connector-service"
+    )
+    labels = connector["spec"]["template"]["metadata"]["labels"]
+    policy = resources["NetworkPolicy"]["spec"]
+    assert all(
+        labels[key] == value
+        for key, value in policy["podSelector"]["matchLabels"].items()
+    )
+    assert policy["policyTypes"] == ["Egress"]
+    assert policy["egress"] == [
+        {
+            "to": [{"ipBlock": {"cidr": "172.18.0.3/32"}}],
+            "ports": [{"protocol": "TCP", "port": 5000}],
+        }
+    ]
+    import tomllib
+
+    for kind in ("kind.yaml", "kind-certification.yaml"):
+        kind_config = yaml.safe_load((ROOT / "tests/helm/smoke" / kind).read_text())
+        containerd = tomllib.loads("\n".join(kind_config["containerdConfigPatches"]))
+        mirrors = containerd["plugins"]["io.containerd.grpc.v1.cri"]["registry"][
+            "mirrors"
+        ]
+        assert mirrors[registry + ":5000"]["endpoint"] == [
+            "http://custos-smoke-registry:5000"
+        ]
     jobs = [
         payload
         for _, payload in calls
@@ -321,6 +372,50 @@ def test_command_failure_does_not_echo_private_process_output(
         )
     assert "sensitive" not in str(result.value)
     assert "private" not in str(result.value)
+
+
+@pytest.mark.parametrize("address", ["", "127.0.0.1", "0.0.0.0", "8.8.8.8"])
+def test_prepare_refuses_an_unusable_or_public_registry_address(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    address: str,
+) -> None:
+    """A missing/private-network mismatch cannot create a broad registry network allowance."""
+    command = Mock(
+        side_effect=[
+            json.dumps({"spec": {"clusterIP": "10.96.0.1"}}),
+            json.dumps({"subsets": [{"addresses": [{"ip": "172.18.0.2"}]}]}),
+            address,
+        ]
+    )
+    monkeypatch.setitem(smoke.prepare.__globals__, "command", command)
+    for key, value in {
+        "NS": "custos-system",
+        "GITHUB_SHA": TAG,
+        "SMOKE_SIDECAR_IMAGE": SIDECAR,
+        "SMOKE_HOOK_HELPER_IMAGE": HELPER,
+    }.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError):
+        smoke.prepare(tmp_path / "values.yaml")
+    assert not (tmp_path / "values.yaml").exists()
+    assert command.call_count == 3
+
+
+@pytest.mark.parametrize("architecture", ["amd64", "arm64"])
+def test_detected_architecture_reaches_the_actual_connector_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    architecture: str,
+) -> None:
+    """Render the real chart to prevent a verified ARM engine falling back to AMD64 hook settings."""
+    monkeypatch.setenv("SMOKE_ARCHITECTURE", architecture)
+    config = next(
+        row
+        for row in managed_render()
+        if row["kind"] == "ConfigMap"
+        and "CONN_HOOK_ARCHITECTURE" in row.get("data", {})
+    )
+    assert config["data"]["CONN_HOOK_ARCHITECTURE"] == architecture
 
 
 def test_readiness_failure_retains_probe_cause_and_ready_arm_logs(
@@ -3531,7 +3626,7 @@ def test_receiver_public_waits_have_a_separate_caller_bound_execution_secret() -
 def test_receiver_seed_separates_native_json_pools_and_caller_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Definition writes serialize JSON themselves; Auth/Connector use the native JSONB codec."""
+    """Only Auth needs the native codec; definitions and Connector serialize JSON in their adapters."""
     import custos_pg
     import custos_pg.pool
     from custos_auth.tokens import mint_token
@@ -3540,7 +3635,9 @@ def test_receiver_seed_separates_native_json_pools_and_caller_credentials(
     execution, _ = mint_token()
     monkeypatch.setenv("CUSTOS_TEST_TOKEN", token)
     monkeypatch.setenv("CUSTOS_TEST_EXECUTION_TOKEN", execution)
-    monkeypatch.setenv("SMOKE_CONNECTOR_IMAGE", "synthetic@sha256:" + "d" * 64)
+    monkeypatch.setenv(
+        "SMOKE_CONNECTOR_IMAGE", "localhost:5001/smoke-oci-registry@sha256:" + "d" * 64
+    )
     monkeypatch.setenv("CUSTOS_PG_DSN", "postgresql://synthetic.invalid/unused")
     pools: list[tuple[dict[str, Any], SimpleNamespace]] = []
 
@@ -3586,14 +3683,121 @@ def test_receiver_seed_separates_native_json_pools_and_caller_credentials(
     assert len(pools) == 3
     assert pools[0][0]["init"] is custos_pg.pool.register_jsonb_codec
     assert pools[1][0] == {}
-    assert pools[2][0]["init"] is custos_pg.pool.register_jsonb_codec
+    assert pools[2][0] == {}
     assert constructors["PgDefinitionAdapter"].call_args.kwargs["lazy"] is pools[1][1]
+    assert constructors["PgCatalogAdapter"].call_args.kwargs["lazy"] is pools[2][1]
+    assert (
+        constructors["PgConnectorInstanceAdapter"].call_args.kwargs["lazy"]
+        is pools[2][1]
+    )
+    from custos_connector.loader.registry import Loader
+
+    reference = catalog.put_connector_type_version.call_args.kwargs["image_ref"]
+    assert Loader._parse_image_ref(reference) == (
+        "smoke-oci-registry",
+        "sha256:" + "d" * 64,
+    )
     assert definitions.put_workflow_version.await_count == 6
     credentials = [call.args[0] for call in auth.put_service_token.await_args_list]
     assert len(credentials) == 2 and credentials[0].hash != credentials[1].hash
     assert all(row.service_account_id == receivers.OPERATOR for row in credentials)
     for _, value in pools:
         value.aclose.assert_awaited_once()
+
+
+def test_receiver_baseline_selects_the_actual_rendered_connector_pod_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The actual orchestration must reach pull phases with two Pods from the chart's label contract."""
+    import runtime
+
+    documents = managed_render()
+    connector = next(
+        row
+        for row in documents
+        if row["kind"] == "Deployment"
+        and row["metadata"]["name"] == "custos-connector-service"
+    )
+    labels = connector["spec"]["template"]["metadata"]["labels"]
+    seen: list[str] = []
+
+    def command(args: list[str], payload: object = None, **kwargs: Any) -> str:
+        """Return Pods only when the selector actually matches rendered labels."""
+        if "pods" in args:
+            selector = args[args.index("-l") + 1]
+            if "connector-service" in selector:
+                seen.append(selector)
+                matches = all(
+                    labels.get(key) == value
+                    for key, value in (
+                        part.split("=", 1) for part in selector.split(",")
+                    )
+                )
+                items = [
+                    {
+                        "metadata": {},
+                        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                    }
+                ] * (2 if matches else 0)
+            else:
+                items = [
+                    {
+                        "status": {
+                            "podIP": "10.244.0.2",
+                            "conditions": [{"type": "Ready", "status": "True"}],
+                        }
+                    }
+                ]
+            return json.dumps({"items": items})
+        if any(value.startswith("secret/") for value in args):
+            return json.dumps(
+                {
+                    "data": {
+                        key: "synthetic"
+                        for key in (
+                            "webhook-key",
+                            "other-webhook-key",
+                            "rotated-webhook-key",
+                            "token",
+                        )
+                    }
+                }
+            )
+        return ""
+
+    def client(
+        _image: str, _address: str, *, phase: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Model per-phase claims solely to test orchestration, never deployed effects."""
+        report: dict[str, Any] = {
+            "sha": TAG,
+            "phase": phase,
+            "elapsedSeconds": 1,
+            "completedScenarios": list(receivers.PHASE_SCENARIOS[phase]),
+            "fullReceiverCertification": False,
+        }
+        if phase in ("wait-setup", "vendor-setup", "pull-setup"):
+            report["waitingRunId"] = "00000000-0000-4000-8000-000000000001"
+        return report
+
+    for key, value in {
+        "NS": "custos-system",
+        "RELEASE": "custos",
+        "GITHUB_SHA": TAG,
+        "IMAGE_PREFIX": "synthetic",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(runtime, "command", command)
+    monkeypatch.setitem(receivers.run.__globals__, "run_client", client)
+    monkeypatch.setitem(receivers.run.__globals__, "observe_wait", Mock())
+    monkeypatch.setitem(receivers.run.__globals__, "publish_vendor_event", Mock())
+    output = tmp_path / "evidence.json"
+    receivers.run(output, baseline_only=True)
+    assert seen
+    assert receivers.validate_evidence(
+        json.loads(output.read_text()), TAG, recovery=False
+    )["baselineComplete"]
 
 
 @pytest.mark.parametrize(

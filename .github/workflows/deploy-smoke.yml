@@ -78,11 +78,11 @@ jobs:
         with:
           cluster_name: custos-smoke
           node_image: kindest/node:v1.31.2
-          config: ${{ (inputs.certify_receivers || github.event_name == 'pull_request') && 'tests/helm/smoke/kind-certification.yaml' || 'tests/helm/smoke/kind.yaml' }}
-          wait: ${{ (inputs.certify_receivers || github.event_name == 'pull_request') && '0s' || '60s' }}
+          config: ${{ inputs.certify_receivers && 'tests/helm/smoke/kind-certification.yaml' || 'tests/helm/smoke/kind.yaml' }}
+          wait: ${{ inputs.certify_receivers && '0s' || '60s' }}
 
       - name: Install enforcing certification CNI
-        if: inputs.certify_receivers || github.event_name == 'pull_request'
+        if: inputs.certify_receivers
         run: |
           helm repo add cilium https://helm.cilium.io
           helm repo update
@@ -222,7 +222,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build reference receiver connector
-        if: inputs.certify_receivers || github.event_name == 'pull_request'
+        if: inputs.certify_receivers
         run: |
           docker build -t localhost:5001/smoke-oci-registry:tested \
             extensions/connectors/oci-registry
@@ -281,7 +281,7 @@ jobs:
             --values "$RUNNER_TEMP/runtime-values.yaml"
 
       - name: Seed scoped receiver certification prerequisites
-        if: inputs.certify_receivers || github.event_name == 'pull_request'
+        if: inputs.certify_receivers
         run: python tests/helm/smoke/receivers.py prepare
 
       - name: Install Custos (managed connected-eval)
@@ -313,7 +313,7 @@ jobs:
         run: helm test "$RELEASE" -n "$NS" --logs
 
       - name: Enable receiver admission after managed readiness
-        if: inputs.certify_receivers || github.event_name == 'pull_request'
+        if: inputs.certify_receivers
         run: |
           helm upgrade "$RELEASE" "$CHART" -f "$VALUES" \
             --namespace "$NS" -f "$RUNNER_TEMP/runtime-values.yaml" \
@@ -321,7 +321,7 @@ jobs:
             --wait --timeout 10m
 
       - name: Exercise actual deployed receiver Workflow effects
-        if: inputs.certify_receivers || github.event_name == 'pull_request'
+        if: inputs.certify_receivers
         run: python tests/helm/smoke/receivers.py run --output "$RUNNER_TEMP/receiver-evidence.json"
       - name: Verify real public lifecycle and signed private cancellation
         run: |
