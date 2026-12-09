@@ -3897,22 +3897,153 @@ def test_receiver_recovery_retains_only_exact_source_complete_evidence(
         "elapsedSeconds": 1.0,
         "fullReceiverCertification": False,
     }
-    command = Mock(return_value=receiver_recovery.PREFIX + json.dumps(record))
-    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    logs = AsyncMock(return_value=receiver_recovery.PREFIX + json.dumps(record))
+    monkeypatch.setitem(receivers.run_recovery.__globals__, "recovery_logs", logs)
     monkeypatch.setenv("NS", "custos-system")
     monkeypatch.setenv("GITHUB_SHA", TAG)
     assert receivers.run_recovery() == record
-    arguments = command.call_args.args[0]
-    assert arguments[4:8] == [
+    assert (
+        logs.call_args.args[0]
+        == (ROOT / "tests/helm/smoke/receiver_recovery.py").read_text()
+    )
+    logs.return_value = receiver_recovery.PREFIX + json.dumps({**record, **change})
+    with pytest.raises(receivers.CertificationFailure, match="invalid phase report"):
+        receivers.run_recovery()
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [None, "failed-step", "runtime-failed", "missing-output", "missing-effect"],
+)
+def test_receiver_recovery_reads_actual_runtime_output(
+    monkeypatch: pytest.MonkeyPatch,
+    defect: str | None,
+) -> None:
+    """Runtime completion must contain the successful expected effect, with the SDK always closed."""
+    import receiver_recovery
+    from custos_workflow.runtime import dapr
+    from custos_workflow.runtime._common import RunState, RunStatus
+
+    run_id = "00000000-0000-4000-8000-000000000001"
+    client = AsyncMock(spec=dapr.WorkflowClient)
+    client.get_workflow_state.side_effect = [
+        None,
+        RunState(
+            instance_id=run_id,
+            name="run_orchestrator",
+            status=RunStatus.FAILED
+            if defect == "runtime-failed"
+            else RunStatus.COMPLETED,
+            created_at=None,
+            last_updated_at=None,
+            serialized_input=None,
+            serialized_output=None
+            if defect == "missing-output"
+            else json.dumps(
+                {
+                    "status": "failed" if defect == "failed-step" else "succeeded",
+                    "outputs": {}
+                    if defect == "missing-effect"
+                    else {"effect": {"observed": True}},
+                }
+            ),
+        ),
+    ]
+    monkeypatch.setattr(dapr, "WorkflowClient", Mock(return_value=client))
+    monkeypatch.setitem(
+        receiver_recovery.verify_runtime_completion.__globals__,
+        "asyncio",
+        SimpleNamespace(timeout=asyncio.timeout, sleep=AsyncMock()),
+    )
+    if defect:
+        with pytest.raises(receiver_recovery.RecoveryFailure):
+            asyncio.run(receiver_recovery.verify_runtime_completion(run_id))
+    else:
+        asyncio.run(receiver_recovery.verify_runtime_completion(run_id))
+    assert all(
+        call.args[0].instance_id == run_id and call.args[0].fetch_payloads
+        for call in client.get_workflow_state.await_args_list
+    )
+    client.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "defect", [None, "missing-proof", "runtime-failure", "no-requests"]
+)
+def test_receiver_recovery_verifies_each_effect_before_acknowledging_the_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    defect: str | None,
+) -> None:
+    """Exercise the real subprocess/stdin handshake; a failed verifier cannot release the probe."""
+    import receiver_recovery
+
+    record = {
+        "sha": TAG,
+        "phase": "recovery",
+        "completedScenarios": list(receiver_recovery.SCENARIOS),
+        "elapsedSeconds": 1.0,
+        "fullReceiverCertification": False,
+    }
+    ids = ["00000000-0000-4000-8000-" + f"{index:012d}" for index in (1, 1, 2, 3)]
+    script = (
+        "import asyncio, json, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'tests/helm/smoke')!r})\n"
+        "import receiver_recovery as probe\n"
+        "async def main():\n"
+        f"    for run_id in {[] if defect == 'no-requests' else ids!r}:\n"
+        "        await probe.completed(None, run_id)\n"
+        f"    print(probe.PREFIX + json.dumps({record!r}), flush=True)\n"
+        "asyncio.run(main())\n"
+    )
+    create = asyncio.create_subprocess_exec
+    processes: list[asyncio.subprocess.Process] = []
+    invocations: list[tuple[str, ...]] = []
+
+    async def create_probe(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        """Replace only kubectl transport, preserving the actual private stream protocol."""
+        invocations.append(args)
+        process = await create(sys.executable, "-c", script, **kwargs)
+        processes.append(process)
+        return process
+
+    def verify(args: list[str], **_kwargs: Any) -> str:
+        """Model a Workflow-container verifier response, never a persisted status read."""
+        assert args[4:8] == [
+            "deployment/custos-workflow-service",
+            "-c",
+            "workflow-service",
+            "--",
+        ]
+        assert args[-2] == "--verify-runtime"
+        if defect == "runtime-failure":
+            raise RuntimeError("controlled runtime verification failure")
+        return (
+            ""
+            if defect == "missing-proof"
+            else receiver_recovery.VERIFIED_PREFIX + args[-1]
+        )
+
+    command = Mock(side_effect=verify)
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    monkeypatch.setenv("NS", "custos-system")
+    monkeypatch.setenv("GITHUB_SHA", TAG)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_probe)
+    if defect:
+        with pytest.raises((receivers.CertificationFailure, RuntimeError)):
+            asyncio.run(receivers.recovery_logs("synthetic-program"))
+    else:
+        logs = asyncio.run(receivers.recovery_logs("synthetic-program"))
+        assert json.loads(logs.removeprefix(receiver_recovery.PREFIX)) == record
+        assert [call.args[0][-1] for call in command.call_args_list] == ids
+    assert invocations[0][3:9] == (
+        "exec",
+        "-i",
         "deployment/custos-trigger-service",
         "-c",
         "trigger-service",
         "--",
-    ]
-    assert command.call_args.kwargs["timeout"] == 600
-    command.return_value = receiver_recovery.PREFIX + json.dumps({**record, **change})
-    with pytest.raises(receivers.CertificationFailure, match="invalid phase report"):
-        receivers.run_recovery()
+    )
+    assert processes[0].returncode is not None
 
 
 @pytest.mark.parametrize("reports", [0, 2])
@@ -3922,8 +4053,8 @@ def test_receiver_recovery_requires_exactly_one_completed_report(
     """Missing or duplicated evidence cannot be promoted merely because exec returned success."""
     import receiver_recovery
 
-    command = Mock(return_value=(receiver_recovery.PREFIX + "{}\n") * reports)
-    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(command=command))
+    logs = AsyncMock(return_value=(receiver_recovery.PREFIX + "{}\n") * reports)
+    monkeypatch.setitem(receivers.run_recovery.__globals__, "recovery_logs", logs)
     monkeypatch.setenv("NS", "custos-system")
     monkeypatch.setenv("GITHUB_SHA", TAG)
     with pytest.raises(receivers.CertificationFailure, match="exactly one"):

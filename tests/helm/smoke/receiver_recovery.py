@@ -4,7 +4,10 @@ Run inside the disposable Trigger container. Only the test process's client
 can lose an acknowledgement or reject a selected send; successful sends always
 use the production Dapr client. No service configuration, tenant identity,
 provider read, receipt, replay implementation or external-effect fence is
-replaced. Reports contain fixed scenario names, not retained requests.
+replaced. The runner verifies runtime output in the Workflow container before
+acknowledging each completion over private stdin; Trigger needs no Workflow
+package, new runtime endpoint or additional network permission. Reports contain
+fixed scenario names, not retained requests.
 """
 
 from __future__ import annotations
@@ -36,6 +39,8 @@ if TYPE_CHECKING:
 WORKSPACE = "workspace-default"
 WORKFLOW = "receiver-certification"
 PREFIX = "RECEIVER_RECOVERY_EVIDENCE "
+VERIFY_PREFIX = "RECEIVER_RECOVERY_VERIFY "
+VERIFIED_PREFIX = "RECEIVER_RECOVERY_VERIFIED "
 SCENARIOS = (
     "real-start-acknowledgement-loss-durably-captured",
     "fresh-production-provider-concurrent-replay-retains-original-run",
@@ -153,18 +158,49 @@ def fixture(identifier: str, subscription: str) -> tuple[NormalizedEvent, StartM
     )
 
 
-async def completed(app: Probe, run_id: str) -> None:
-    """Require the actual production read model's successful terminal state, not start acceptance."""
-    from custos_spl.ids import RunId, WorkspaceId
+async def completed(_app: Probe, run_id: str) -> None:
+    """Block until the runner verifies this run's real output in the Workflow container."""
+    print(VERIFY_PREFIX + run_id, flush=True)
+    async with asyncio.timeout(200):
+        acknowledgement = await asyncio.to_thread(sys.stdin.readline)
+    if acknowledgement != VERIFIED_PREFIX + run_id + "\n":
+        raise RecoveryFailure("recovery workflow completion was not verified")
 
-    async with asyncio.timeout(180):
-        while True:
-            row = await app.metadata.get_run(WorkspaceId(WORKSPACE), RunId(run_id))
-            if row is not None and row.status == "succeeded":
-                return
-            if row is not None and row.status in {"failed", "cancelled"}:
-                raise RecoveryFailure("recovery workflow did not succeed")
-            await asyncio.sleep(1)
+
+async def verify_runtime_completion(run_id: str) -> None:
+    """Require SDK completion and a successful RunOutput containing the fixture's actual effect."""
+    from custos_workflow.runs.orchestrator import RunOutput
+    from custos_workflow.runtime._common import GetRunStateRequest, RunStatus
+    from custos_workflow.runtime.dapr import WorkflowClient
+
+    client = WorkflowClient()
+    try:
+        async with asyncio.timeout(180):
+            while True:
+                state = await client.get_workflow_state(
+                    GetRunStateRequest(instance_id=run_id, fetch_payloads=True)
+                )
+                if state is not None and state.status == RunStatus.COMPLETED:
+                    if state.instance_id != run_id or state.serialized_output is None:
+                        raise RecoveryFailure("recovery runtime output is missing")
+                    raw: object = json.loads(state.serialized_output)
+                    if not isinstance(raw, dict):
+                        raise RecoveryFailure("recovery runtime output is invalid")
+                    outcome = RunOutput.model_validate(raw)
+                    if (
+                        outcome.status != "succeeded"
+                        or outcome.outputs.get("effect", {}).get("observed") is not True
+                    ):
+                        raise RecoveryFailure("recovery workflow did not succeed")
+                    return
+                if state is not None and state.status in {
+                    RunStatus.FAILED,
+                    RunStatus.TERMINATED,
+                }:
+                    raise RecoveryFailure("recovery workflow did not succeed")
+                await asyncio.sleep(1)
+    finally:
+        await client.aclose()
 
 
 async def lost_ack() -> None:
@@ -330,9 +366,8 @@ async def partial_success() -> None:
             or observed.calls != 1
         ):
             raise RecoveryFailure("redelivery did not retain original producer results")
-        await asyncio.gather(
-            completed(app, first_run), completed(app, current.result_id)
-        )
+        await completed(app, first_run)
+        await completed(app, current.result_id)
 
 
 async def run() -> dict[str, Any]:
@@ -351,7 +386,11 @@ async def run() -> dict[str, Any]:
 
 if __name__ == "__main__":
     try:
-        print(PREFIX + json.dumps(asyncio.run(run()), allow_nan=False), flush=True)
+        if len(sys.argv) == 3 and sys.argv[1] == "--verify-runtime":
+            asyncio.run(verify_runtime_completion(sys.argv[2]))
+            print(VERIFIED_PREFIX + sys.argv[2], flush=True)
+        else:
+            print(PREFIX + json.dumps(asyncio.run(run()), allow_nan=False), flush=True)
     except (RuntimeError, ValueError, OSError, TimeoutError) as error:
         print(
             "RECEIVER_RECOVERY_FAILED " + type(error).__name__,

@@ -1281,30 +1281,109 @@ def run_client(
     return validate_report(reports[0], phase, os.environ["GITHUB_SHA"])
 
 
-def run_recovery() -> dict[str, Any]:
-    """Execute the controlled-fault probe privately in the actual configured Trigger container."""
+async def recovery_logs(program: str) -> str:
+    """Verify each Trigger completion request in Workflow before allowing replay to continue.
+
+    Only fixed protocol lines are consumed from private exec streams. Reap the owned
+    kubectl process on every exit; closing stdin also unblocks the remote probe.
+    """
     import runtime as smoke
+    from receiver_recovery import PREFIX, VERIFIED_PREFIX, VERIFY_PREFIX
+
+    process = await asyncio.create_subprocess_exec(
+        "kubectl",
+        "-n",
+        os.environ["NS"],
+        "exec",
+        "-i",
+        "deployment/custos-trigger-service",
+        "-c",
+        "trigger-service",
+        "--",
+        "env",
+        "GITHUB_SHA=" + os.environ["GITHUB_SHA"],
+        "python",
+        "-c",
+        program,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    reports: list[str] = []
+    verified: list[str] = []
+    try:
+        async with asyncio.timeout(600):
+            while line := await process.stdout.readline():
+                text = line.decode().rstrip("\n")
+                if text.startswith(VERIFY_PREFIX):
+                    run_id = text.removeprefix(VERIFY_PREFIX)
+                    if (
+                        len(verified) >= 4
+                        or re.fullmatch(
+                            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run_id
+                        )
+                        is None
+                    ):
+                        raise CertificationFailure("recovery: invalid runtime request")
+                    output = await asyncio.to_thread(
+                        smoke.command,
+                        [
+                            "kubectl",
+                            "-n",
+                            os.environ["NS"],
+                            "exec",
+                            "deployment/custos-workflow-service",
+                            "-c",
+                            "workflow-service",
+                            "--",
+                            "python",
+                            "-c",
+                            program,
+                            "--verify-runtime",
+                            run_id,
+                        ],
+                        timeout=200,
+                    )
+                    proofs = [
+                        entry
+                        for entry in output.splitlines()
+                        if entry.startswith(VERIFIED_PREFIX)
+                    ]
+                    if proofs != [VERIFIED_PREFIX + run_id]:
+                        raise CertificationFailure("recovery: runtime proof is missing")
+                    verified.append(run_id)
+                    process.stdin.write((VERIFIED_PREFIX + run_id + "\n").encode())
+                    await process.stdin.drain()
+                elif text.startswith(PREFIX):
+                    reports.append(text)
+            if await process.wait() != 0:
+                raise CertificationFailure("recovery: deployed probe failed")
+            if (
+                len(verified) != 4
+                or verified[0] != verified[1]
+                or len(set(verified)) != 3
+            ):
+                raise CertificationFailure(
+                    "recovery: runtime verification is incomplete"
+                )
+            return "\n".join(reports)
+    finally:
+        process.stdin.close()
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+
+
+def run_recovery() -> dict[str, Any]:
+    """Require controlled recovery plus runner-verified actual Workflow output for every effect."""
     from receiver_recovery import PREFIX
 
     program = Path(__file__).with_name("receiver_recovery.py").read_text()
-    logs = smoke.command(
-        [
-            "kubectl",
-            "-n",
-            os.environ["NS"],
-            "exec",
-            "deployment/custos-trigger-service",
-            "-c",
-            "trigger-service",
-            "--",
-            "env",
-            "GITHUB_SHA=" + os.environ["GITHUB_SHA"],
-            "python",
-            "-c",
-            program,
-        ],
-        timeout=600,
-    )
+    logs = asyncio.run(recovery_logs(program))
     reports = [
         json.loads(line.removeprefix(PREFIX))
         for line in logs.splitlines()

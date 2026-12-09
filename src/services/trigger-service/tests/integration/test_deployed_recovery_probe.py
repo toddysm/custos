@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -136,15 +137,21 @@ async def test_probe_rejects_replay_that_retargets_an_existing_run(
         await probe.lost_ack()
 
 
-async def test_probe_does_not_confuse_accepted_start_with_success(
+@pytest.mark.parametrize("verified", [False, True])
+async def test_probe_requires_runner_verified_runtime_before_continuing(
     probe: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    verified: bool,
 ) -> None:
-    """A provider-confirmed failed Workflow is never accepted merely because its run exists."""
-
-    async def failed(*_args: object) -> SimpleNamespace:
-        """Return a real-shaped terminal failure without waiting for the probe's deadline."""
-        return SimpleNamespace(status="failed")
-
-    application = probe.Probe(SimpleNamespace(), SimpleNamespace(get_run=failed))
-    with pytest.raises(probe.RecoveryFailure, match="did not succeed"):
+    """A stale metadata row cannot bypass the private per-run runtime-verification handshake."""
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(probe.VERIFIED_PREFIX + "run\n" if verified else "")
+    )
+    application = probe.Probe(SimpleNamespace(), SimpleNamespace(status="succeeded"))
+    if verified:
         await probe.completed(application, "run")
+    else:
+        with pytest.raises(probe.RecoveryFailure, match="completion was not verified"):
+            await probe.completed(application, "run")
+    assert capsys.readouterr().out == probe.VERIFY_PREFIX + "run\n"

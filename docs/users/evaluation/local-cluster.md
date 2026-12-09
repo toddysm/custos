@@ -84,6 +84,8 @@ installation steps from the deployment-smoke workflow instead of maintaining
 a second installation recipe. It creates its own kind cluster and registry,
 uses a temporary kubeconfig rather than changing your current context, and
 removes only its own resources on success, failure or interruption.
+Generated manifests, including the PostgreSQL Cluster, stay in the run's private
+temporary directory rather than shared fixed paths.
 It never starts or reconfigures your container runtime.
 
 Use an existing **dedicated, idle local Docker-compatible engine**, with at
@@ -134,6 +136,8 @@ this four-receiver baseline does not certify the other recovery, scale, security
 shutdown matrices. The recovery probe is preserved for separately authorized
 execution; direct receiver-script invocation retains its existing recovery
 behavior unless `--baseline-only` is supplied.
+That probe verifies successful runtime output in the Workflow container before
+replay proceeds; it does not rely on the persisted run status becoming terminal.
 
 On failure, the result records the last completed installation steps and safe
 failure category. Captured command streams and credentials are not printed.

@@ -242,8 +242,8 @@ jobs:
           helm template "$RELEASE" "$CHART" -f "$VALUES" \
             --namespace "$NS" \
             --set postgres.storageClass=standard \
-            --show-only charts/cnpg/templates/cluster.yaml > /tmp/pg-cluster.yaml
-          kubectl apply -n "$NS" -f /tmp/pg-cluster.yaml
+            --show-only charts/cnpg/templates/cluster.yaml > "${RUNNER_TEMP:?}/pg-cluster.yaml"
+          kubectl apply -n "$NS" -f "${RUNNER_TEMP:?}/pg-cluster.yaml"
           kubectl wait --for=condition=Ready cluster/custos -n "$NS" --timeout=5m
 
       - name: Install Redis broker

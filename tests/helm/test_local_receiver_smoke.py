@@ -113,6 +113,37 @@ def test_replay_uses_the_reviewed_workflow_instead_of_duplicated_setup() -> None
     assert len(local.workflow_steps()) == len(local.STEPS)
 
 
+def test_postgres_manifest_uses_run_owned_temporary_storage(tmp_path: Path) -> None:
+    """Replaying the real shell step cannot overwrite a pre-existing shared-path symlink target."""
+    private = tmp_path / "private"
+    private.mkdir()
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_text("preserve")
+    shared = tmp_path / "pg-cluster.yaml"
+    shared.symlink_to(unrelated)
+    script = dict(local.workflow_steps())["Pre-provision Postgres (CNPG Cluster)"]
+    script = script.replace("/tmp/pg-cluster.yaml", str(shared))
+    local.subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'helm() { printf "synthetic-manifest"; }; kubectl() { :; };\n' + script,
+        ],
+        env={
+            **local.os.environ,
+            "RUNNER_TEMP": str(private),
+            "NS": "synthetic",
+            "RELEASE": "custos",
+            "CHART": ".",
+            "VALUES": ".",
+        },
+        check=True,
+        capture_output=True,
+    )
+    assert unrelated.read_text() == "preserve"
+    assert (private / "pg-cluster.yaml").read_text() == "synthetic-manifest"
+
+
 def test_preflight_refuses_a_remote_engine_before_running_container_commands(
     monkeypatch: pytest.MonkeyPatch,
     isolated_python: None,
